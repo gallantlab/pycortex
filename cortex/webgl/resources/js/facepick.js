@@ -111,15 +111,19 @@ PickPosition.prototype = {
                 this.uniforms.thickmix.value, 
                 ax.idx);
 
-            var inv = (new THREE.Matrix4()).getInverse(this.xfm);
-            var vox = vert.base.clone().applyMatrix4(this.xfm);
-            var voxpos = new THREE.Vector3(Math.round(vox.x), Math.round(vox.y), Math.round(vox.z));
-	    ax.vox.applyMatrix(ax.lastxfm);
-            ax.vox.applyMatrix(inv);
-	    ax.lastxfm = this.xfm;
-            ax.vox.position.copy(voxpos.applyMatrix4(inv).sub(vert.base));
-
-            ax.vox.visible = this.uniforms.surfmix.value == 0;
+            if (!isNaN(this.xfm.elements[0])) {
+                var inv = (new THREE.Matrix4()).getInverse(this.xfm);
+                var vox = vert.base.clone().applyMatrix4(this.xfm);
+                var voxpos = new THREE.Vector3(Math.round(vox.x), Math.round(vox.y), Math.round(vox.z));
+                if (ax.lastxfm && !isNaN(ax.lastxfm.elements[0]))
+                    ax.vox.applyMatrix(ax.lastxfm);
+                ax.vox.applyMatrix(inv);
+                ax.lastxfm = this.xfm.clone();
+                ax.vox.position.copy(voxpos.applyMatrix4(inv).sub(vert.base));
+                ax.vox.visible = this.uniforms.surfmix.value == 0;
+            } else {
+                ax.vox.visible = false;
+            }
             ax.group.position.copy(addFlatNorm(vert.pos, vert.norm, this.uniforms.surfmix.value));
             //console.log(marker.position);
             ax.group.scale.x = 1.000-this.uniforms.surfmix.value;
@@ -132,6 +136,7 @@ PickPosition.prototype = {
             this.z.dispose();
         }
         
+        this.width = w;
         this.height = h;
         this.x = new THREE.WebGLRenderTarget(w, h, {
             minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter,
@@ -150,9 +155,19 @@ PickPosition.prototype = {
         });
     },
 
+    ensureSize: function(w, h) {
+        if (!w || !h || w < 1 || h < 1)
+            return;
+        if (!this.x || this.width !== w || this.height !== h)
+            this.resize(w, h);
+    },
+
     draw: function(renderer, camera, debug) {
         var clearAlpha = renderer.getClearAlpha();
         var clearColor = renderer.getClearColor().clone();
+        var gl = renderer.context;
+        var hadScissor = gl ? gl.isEnabled(gl.SCISSOR_TEST) : false;
+        renderer.enableScissorTest(false);
         renderer.setClearColor(0x0, 0);
 
         this.markers.left.visible = false;
@@ -166,14 +181,18 @@ PickPosition.prototype = {
         renderer.render(this.scene, camera, this.y);
         this.scene.overrideMaterial = this.shade_z;
         renderer.render(this.scene, camera, this.z);
+        this.scene.overrideMaterial = null;
+        renderer.setRenderTarget(null);
 
         this.markers.left.visible = true;
         this.markers.right.visible = true;
 
         renderer.setClearColor(clearColor, clearAlpha);
+        if (hadScissor)
+            renderer.enableScissorTest(true);
     },
 
-    _pick: function(x, y, gl) {
+    _pick: function(x, y, gl, renderer) {
         var unpack = function(buf) {
             return buf[0]/(256*256*256*256) + buf[1]/(256*256*256) + buf[2]/(256*256) + buf[3]/256;
         }
@@ -196,6 +215,8 @@ PickPosition.prototype = {
         gl.bindFramebuffer(gl.FRAMEBUFFER, this.z.__webglFramebuffer);
         gl.readPixels(x, this.height - y, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, zbuf);
         gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        if (renderer)
+            renderer.setRenderTarget(null);
         var pos = world(xbuf, ybuf, zbuf);
         if (pos && this.lkdt && this.rkdt) {
             var left = this.lkdt.nearest([pos.x, pos.y, pos.z], 1)[0];
@@ -213,7 +234,7 @@ PickPosition.prototype = {
         }
 
         this.draw(renderer, scene);
-        let p = this._pick(x, y, renderer.context);
+        let p = this._pick(x, y, renderer.context, renderer);
         if (p) {
             let point = mriview.get_position(
                 this.posdata[p.hemi],
@@ -239,7 +260,7 @@ PickPosition.prototype = {
     pick: function(renderer, scene, x, y, keep) {
         // DISABLE MULTI-CURSORS to make linking to voxels easy
         this.draw(renderer, scene);
-        var p = this._pick(x, y, renderer.context);
+        var p = this._pick(x, y, renderer.context, renderer);
     	if (p) {
     	    //var vec = p.pos.clone().applyMatrix4(this.xfm); // this uses "actual" picked coordinates, but is not very accurate (and doesn't match display!)
     	    var vert = mriview.get_position(this.posdata[p.hemi],
@@ -346,10 +367,11 @@ PickPosition.prototype = {
         }
     },
 
-    addMarker: function(hemi, ptidx, keep) {
+    addMarker: function(hemi, ptidx, keep, color) {
         for (var i = 0; i < this.axes.length; i++) {
             if (keep === true) {
-                this.axes[i].obj.material.color.setRGB(180,180,180);
+                if (this.axes[i].axes)
+                    this.axes[i].axes.material.color.setHex(0xb4b4b4);
             } else {
                 this.markers[this.axes[i].hemi].remove(this.axes[i].group);
                 delete this.axes[i];
@@ -360,7 +382,7 @@ PickPosition.prototype = {
             this.axes = [];
 	
 	    // Create axes
-        var axes = makeAxes(500, 0xffffff);
+        var axes = makeAxes(500, color === undefined ? 0xffffff : color);
         var group = new THREE.Group();
         group.add(axes.axes);
         group.add(axes.vox);

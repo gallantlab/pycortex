@@ -372,7 +372,12 @@ class Database:
             getattr(surfinfo, type)(surfifile, subject, **kwargs)
 
         npz = np.load(surfifile)
-        if "left" in npz and "right" in npz:
+        if (
+            "left" in npz
+            and "right" in npz
+            and npz["left"].ndim == 1
+            and npz["right"].ndim == 1
+        ):
             from .dataset import Vertex
             verts = np.hstack([npz['left'], npz['right']])
             npz.close()

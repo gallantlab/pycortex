@@ -50,7 +50,9 @@ webgl
     :toctree:generated/
 
     show
+    show_multi
     make_static
+    make_static_multi
 
 
 dataset
@@ -124,6 +126,8 @@ freesurfer
     flatten
     import_subj
     import_flat
+    import_sphere_reg
+    read_subject_sphere_reg
     autoflatten_subject
     show_surf
 	make_fiducial

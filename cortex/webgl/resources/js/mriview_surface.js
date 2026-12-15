@@ -54,6 +54,7 @@ var mriview = (function(module) {
         this._uniform_illumination = this._lighting_defaults.uniform_illumination;
         this._topleft_lighting = this._lighting_defaults.topleft_lighting;
         this._flat = 0;
+        this._last_clipped = 0;
         this._leftvis = true;
         this._rightvis = true;
         this.shaders = {};
@@ -99,6 +100,8 @@ var mriview = (function(module) {
                 smoothness:  { type:'f', value:parseFloat(viewopts.smoothness)},
                 contrast:    { type:'f', value:parseFloat(viewopts.contrast)},
                 extratex:   { type:'t', value:null},
+                voxlineColor: { type:'c', value:new THREE.Color(viewopts.voxline_color || '#ffffff')},
+                voxlineWidth: { type:'f', value:parseFloat(viewopts.voxline_width) || 0.01},
 
                 // screen:     { type:'t', value:this.volumebuf},
                 // screen_size:{ type:'v2', value:new THREE.Vector2(100, 100)},
@@ -434,6 +437,7 @@ var mriview = (function(module) {
     module.Surface.prototype.clearShaders = function() {
         for (var name in this.shaders) {
             this.shaders[name].dispose();
+            delete this.shaders[name];
         }
     }
     module.Surface.prototype.prerender = function(renderer, scene, camera) {
@@ -500,7 +504,6 @@ var mriview = (function(module) {
         }
     };
 
-    var _last_clipped = 0;
     module.Surface.prototype.setMix = function(mix) {
         if (mix === undefined)
             return this.uniforms.surfmix.value;
@@ -517,18 +520,18 @@ var mriview = (function(module) {
         }
 
         //Swap out the polys array between the culled and full when flattening
-        if (clipped > 0 && _last_clipped == 0) {
+        if (clipped > 0 && this._last_clipped == 0) {
             this.hemis.left.attributes.index = this.hemis.left.culled.index;
             this.hemis.left.offsets = this.hemis.left.culled.offsets;
             this.hemis.right.attributes.index = this.hemis.right.culled.index;
             this.hemis.right.offsets = this.hemis.right.culled.offsets;
-        } else if (clipped == 0 && _last_clipped > 0) {
+        } else if (clipped == 0 && this._last_clipped > 0) {
             this.hemis.left.attributes.index = this.hemis.left.fullind.index;
             this.hemis.left.offsets = this.hemis.left.fullind.offsets;
             this.hemis.right.attributes.index = this.hemis.right.fullind.index;
             this.hemis.right.offsets = this.hemis.right.fullind.offsets;
         }
-        _last_clipped = clipped;
+        this._last_clipped = clipped;
 
         //Lighting follows the flatmap: see _autoLighting
         this._flat = clipped;
@@ -546,14 +549,20 @@ var mriview = (function(module) {
 
         let mix = this.uniforms.surfmix.value;
         var smix = mix * (this.names.length - 1);
-        var factor = 1 - Math.abs(smix - (this.names.length-1));
-        let clipped = 0 <= factor ? (factor <= 1 ? factor : 1) : 0;
+        var clipped = 0;
+        if (this.flatlims !== undefined) {
+            var factor = 1 - Math.abs(smix - (this.names.length - 1));
+            clipped = 0 <= factor ? (factor <= 1 ? factor : 1) : 0;
+        }
         this.dispatchEvent({type:'mix', flat:clipped, mix:mix, thickmix:this.uniforms.thickmix.value});
-        viewer.schedule()
+        var v = this.viewer || (typeof viewer !== "undefined" ? viewer : null);
+        if (v) v.schedule()
 
-        var gui = this.ui._gui
-        for (var i in gui.__controllers) {
-            gui.__controllers[i].updateDisplay();
+        var gui = this.ui && this.ui._gui;
+        if (gui && gui.__controllers) {
+            for (var i in gui.__controllers) {
+                gui.__controllers[i].updateDisplay();
+            }
         }
     };
     module.Surface.prototype.changeDepth = function(direction) {
@@ -589,7 +598,8 @@ var mriview = (function(module) {
         let newVal = this.uniforms.surfmix.value + inc;
         if (0.0 <= newVal && newVal <= 1.0) {
             this.setMix(newVal);
-            viewer.schedule();
+            var v = this.viewer || (typeof viewer !== "undefined" ? viewer : null);
+            if (v) v.schedule();
         }
     }
     module.Surface.prototype.setPivot = function(val) {
@@ -693,7 +703,8 @@ var mriview = (function(module) {
     };
     module.Surface.prototype.toggleLeftVis = function() {
         this.setLeftVis(!this._leftvis);
-        viewer.schedule();
+        var v = this.viewer || (typeof viewer !== "undefined" ? viewer : null);
+        if (v) v.schedule();
     };
     module.Surface.prototype.setRightVis = function(val) {
         if (val === undefined)
@@ -704,11 +715,14 @@ var mriview = (function(module) {
     };
     module.Surface.prototype.toggleRightVis = function() {
         this.setRightVis(!this._rightvis);
-        viewer.schedule();
+        var v = this.viewer || (typeof viewer !== "undefined" ? viewer : null);
+        if (v) v.schedule();
     };
     module.Surface.prototype.toggleOpacity = function() {
         // Toggle between hidden (0) and the last visible opacity, so a slider
         // value like 0.7 survives an off/on round trip instead of rounding to 1.
+        var v = this.viewer || (typeof viewer !== "undefined" ? viewer : null);
+        if (!v || !v.ui) return;
         var current = this.uniforms.dataAlpha.value;
         var newValue;
         if (current > 0) {
@@ -717,9 +731,9 @@ var mriview = (function(module) {
         } else {
             newValue = this._savedOpacity || 1;
         }
-        var surface = Object.keys(viewer.ui._desc.surface).filter((key) => key[0] != '_')[0]
-        viewer.ui.set('surface.' + surface + '.opacity', newValue)
-        viewer.schedule();
+        var surface = Object.keys(v.ui._desc.surface).filter((key) => key[0] != '_')[0]
+        v.ui.set('surface.' + surface + '.opacity', newValue)
+        v.schedule();
     };
     module.Surface.prototype.setLayers = function(val) {
         if (val === undefined)
@@ -734,10 +748,13 @@ var mriview = (function(module) {
             this._layers = 1;
         }
         this.resetShaders();
-        viewer.schedule();
-        var gui = this.ui._gui
-        for (var i in gui.__controllers) {
-            gui.__controllers[i].updateDisplay();
+        var v = this.viewer || (typeof viewer !== "undefined" ? viewer : null);
+        if (v) v.schedule();
+        var gui = this.ui && this.ui._gui;
+        if (gui && gui.__controllers) {
+            for (var i in gui.__controllers) {
+                gui.__controllers[i].updateDisplay();
+            }
         }
     }
     module.Surface.prototype.setDither = function(val) {

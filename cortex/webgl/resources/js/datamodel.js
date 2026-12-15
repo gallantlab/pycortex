@@ -147,23 +147,28 @@ NParray.fromURL = function(url, callback) {
         // console.log("Array size: " + array.size);
         // console.log("Array dtype: " + array.dtype);
 
+        callback(array);
+
         if (xhr.status == 206) {
             // We got partial data, we're streaming it
             var length = array.dtype.BYTES_PER_ELEMENT * array.size;
             var increment = array._slice * array.dtype.BYTES_PER_ELEMENT || length;
             var offset = 10 + headerLength;
             Stream(url, length, increment, offset).progress(array.update.bind(array)).done(hideload);
-        } else if (xhr.status == 200) { 
+        } else if (xhr.status == 200) {
             // Server doesn't support partial data, returned the whole thing
-            array.update(buffer.slice(10 + headerLength));
+            var payload = buffer.slice(10 + headerLength);
+            var nFrames = array.shape.length > 1 ? array.shape[0] : 1;
+            for (var f = 0; f < nFrames; f++) {
+                array.update(payload);
+            }
+            if (array.loaded.state() !== "resolved") {
+                array.loaded.resolve();
+            }
             hideload();
-            // console.log("Data length: " + array.data.length);
-            // console.log("Data: " + array.data);
+        } else {
+            hideload();
         }
-
-        // Finish up
-        hideload();
-        callback(array);
     }
 
     xhr.onerror = function() {

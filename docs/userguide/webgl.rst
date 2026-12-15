@@ -181,6 +181,41 @@ labels  toggle roi labels
 ======= ===================
 
 
+Multi-Panel and Multi-Subject Viewer
+------------------------------------
+
+:func:`cortex.webgl.show_multi` (also exposed as :func:`cortex.webshow_multi`)
+and :func:`cortex.webgl.make_static_multi` display multiple panels side-by-side
+inside a single WebGL canvas using scissor/viewport passes. Sharing one WebGL
+context avoids browser per-page context limits (typically around 16) when
+inspecting large cohorts or comparing many contrasts simultaneously.
+
+Key capabilities include:
+
+- **Yoked camera and unfolding**: rotating, zooming, panning, unfolding
+  (:kbd:`r` / :kbd:`i` / :kbd:`f` or the *Unfold* slider), and switching between
+  folded, inflated, and 2D flatmap views stay synchronized across all panels
+  when *Yoke* is active.
+- **Cross-subject FreeSurfer cursor mapping**: clicking any cortical point
+  projects the picked vertex through FreeSurfer spherical registration
+  (``sphere.reg``, cached in ``surface-info/sphere_reg.npz`` by
+  :func:`cortex.freesurfer.import_subj` or
+  :func:`cortex.freesurfer.import_sphere_reg`) so cursors jump to the
+  homologous location across different participants' native meshes and flatmaps.
+- **Pinned reference template**: pass ``reference="fsaverage"`` (or any subject
+  in your filestore or ``$SUBJECTS_DIR``, positioned at ``"top"``, ``"left"``,
+  or ``"grid"``) to anchor individual participant panels against a group
+  template with ROIs or sulci overlaid.
+- **Additional shortcuts**: ``y`` toggles camera/unfold yoking, ``k`` toggles
+  cross-panel cursor sync, ``p`` / ``u`` steps cortical depth,
+  ``Shift + L`` / ``Shift + R`` toggles left/right hemispheres, double-clicking a
+  panel maximizes or restores it, and ``Esc`` clears the cursor or exits
+  maximize mode.
+
+See :ref:`sphx_glr_auto_examples_webgl_plot_multiview.py` for an end-to-end
+example.
+
+
 WebGL Viewer Technical Details
 ------------------------------
 
