@@ -4,22 +4,41 @@ import os
 import string
 import warnings
 from functools import reduce
+from typing import Optional, Union, cast
 
 import numpy as np
+import numpy.typing as npt
+from scipy import sparse
 
 from .. import dataset, utils
 from ..database import db
 from ..options import config
 
 
-def make_flatmap_image(braindata, height=1024, recache=False, nanmean=False, **kwargs):
+def _rgba_nan_mask(raw: dataset.Dataview, shape: tuple[int, ...]) -> Optional[npt.NDArray[np.bool_]]:
+    """Boolean NaN mask (or None) stored by a raw conversion (``Volume.raw``,
+    ``Volume2D.raw``, ...), in the layout of the uint8 RGBA representation
+    ``shape`` (time axis included). None for native RGB dataviews: there NaN
+    has become alpha 0 and is indistinguishable from intentional transparency,
+    exactly as in the WebGL viewer's RGB textures.
+    """
+    stored = getattr(raw, "_nan_mask", None)
+    if stored is None:
+        return None
+    stored = np.asarray(stored, dtype=bool)
+    if stored.size != int(np.prod(shape)):
+        return None
+    return stored.reshape(shape)
+
+
+def make_flatmap_image(braindata: Union[dataset.Volume, dataset.Vertex, dataset.Dataview], height: int=1024, recache: bool=False, nanmean: bool=True, **kwargs) -> tuple[Union[npt.NDArray[np.uint8], npt.NDArray[np.floating]], npt.NDArray[np.floating]]:
     """Generate flatmap image from volumetric brain data
 
     This 
 
     Parameters
     ----------
-    braindata : one of: {cortex.Volume, cortex.Vertex, cortex.Dataview)
+    braindata : one of: {cortex.Volume, cortex.Vertex, cortex.Dataview}
         Object containing containing data to be plotted, subject (surface identifier), 
         and transform.
     height : scalar 
@@ -27,16 +46,24 @@ def make_flatmap_image(braindata, height=1024, recache=False, nanmean=False, **k
     recache : boolean
         Whether or not to recache intermediate files. Takes longer to plot this way, potentially
         resolves some errors. Useful if you've made changes to the alignment.
-    nanmean : bool, optional (default = False)
-        If True, NaNs in the data will be ignored when averaging across layers.
+    nanmean : bool, optional (default = True)
+        If True, NaN voxels are ignored when averaging across cortical
+        thickness (mean([1, NaN]) = 1); if False, any NaN voxel contributing
+        to a pixel makes it NaN / transparent. For 2D dataviews the NaN mask
+        of the conversion to RGBA is used. For RGB dataviews NaN has already
+        become alpha 0, so fully transparent voxels count as missing: they
+        are skipped by ``nanmean=True`` and alpha-weighted otherwise (the
+        same rule as the WebGL viewer's RGB textures).
     kwargs : idk
         idk
 
     Returns
     -------
-    image : 
-
-    extents :
+    image : numpy.ndarray[np.uint8] or numpy.ndarray[np.floating]
+        The generated flatmap image. uint8 if braindata's data is already
+        uint8, otherwise cast to float.
+    extents : numpy.ndarray[np.floating]
+        The extents of the generated flatmap image.
 
     """
     mask, extents = get_flatmask(braindata.subject, height=height, recache=recache)
@@ -49,8 +76,10 @@ def make_flatmap_image(braindata, height=1024, recache=False, nanmean=False, **k
                                **kwargs)
         
         if isinstance(braindata, dataset.Vertex2D):
-            data = braindata.raw.vertices
+            raw = braindata.raw
+            data = raw.vertices
         else:
+            raw = braindata
             data = braindata.vertices
     else:
         pixmap = get_flatcache(braindata.subject,
@@ -59,8 +88,10 @@ def make_flatmap_image(braindata, height=1024, recache=False, nanmean=False, **k
                                recache=recache,
                                **kwargs)
         if isinstance(braindata, dataset.Volume2D):
-            data = braindata.raw.volume
+            raw = braindata.raw
+            data = raw.volume
         else:
+            raw = braindata
             data = braindata.volume
 
     if data.shape[0] > 1:
@@ -70,8 +101,43 @@ def make_flatmap_image(braindata, height=1024, recache=False, nanmean=False, **k
         # Convert data to float to avoid image artifacts
         data = data.astype(float)
     if data.dtype == np.uint8:
+        # RGBA data. Average across cortical thickness in *premultiplied*
+        # space, as the WebGL viewer does (textures are uploaded with
+        # premultiplyAlpha=true), then un-premultiply. Averaging straight RGBA
+        # lets transparent voxels (NaN, alpha=0) bleed their (black) color
+        # into neighbouring pixels, producing dark halos in quickflat only.
+        rgba = data.reshape(-1, 4).astype(np.float64) / 255.
+        alpha = rgba[:, 3:4]
+        premult = np.concatenate([rgba[:, :3] * alpha, alpha], axis=1)
+        avg = np.asarray(pixmap.dot(premult))
+
+        # NaN handling (``nanmean``), as in the float branch below. NaN has
+        # already become alpha 0 in the RGBA conversion, so the voxel validity
+        # comes from the NaN mask when the conversion provides one (2D views,
+        # Volume.raw) and otherwise -- native RGB, like the WebGL RGB
+        # textures -- from "fully transparent".
+        nan_mask = _rgba_nan_mask(raw, data.shape[:-1])
+        if nan_mask is not None:
+            valid = ~nan_mask.ravel()
+        else:
+            valid = alpha[:, 0] > 0
+        w_valid = np.asarray(pixmap.dot(valid.astype(np.float64))).ravel()
+        if nanmean:
+            # mean over the valid voxels only: mean([c, NaN]) = c
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", RuntimeWarning)
+                avg = np.where(w_valid[:, None] > 0, avg / w_valid[:, None], 0.)
+        elif nan_mask is not None:
+            # any NaN voxel contributing to the pixel hides it
+            w_nan = np.asarray(pixmap.dot((~valid).astype(np.float64))).ravel()
+            avg[w_nan > 0] = 0.
+
+        out = np.zeros_like(avg)
+        opaque = avg[:, 3] > 0
+        out[opaque, :3] = avg[opaque, :3] / avg[opaque, 3:4]
+        out[:, 3] = avg[:, 3]
         img = np.zeros(mask.shape+(4,), dtype=np.uint8)
-        img[mask] = pixmap * data.reshape(-1, 4)
+        img[mask] = np.round(np.clip(out, 0, 1) * 255).astype(np.uint8)
         img = img.transpose(1,0,2)[::-1]
         # Make img a c-contiguous array or pil will complain when saving it
         if not img.flags["C_CONTIGUOUS"]:
@@ -100,7 +166,7 @@ def make_flatmap_image(braindata, height=1024, recache=False, nanmean=False, **k
             averaged_data = pixmap.dot(np.nan_to_num(data.ravel()))
             ignored = np.isnan(data.ravel())
             if isinstance(data, np.ma.MaskedArray):
-                ignored = ignored.filled()  # masked voxels are also ignored
+                ignored = cast(np.ma.MaskedArray, ignored).filled()  # masked voxels are also ignored
 
         if ignored is not None:
             weights_not_ignored = pixmap.dot((~ignored).astype(data.dtype))
@@ -117,7 +183,7 @@ def make_flatmap_image(braindata, height=1024, recache=False, nanmean=False, **k
 
         return img, extents
 
-def get_flatmask(subject, height=1024, recache=False):
+def get_flatmask(subject: str, height: int=1024, recache: bool=False) -> tuple[npt.NDArray[np.bool_], npt.NDArray[np.floating]]:
     """
     Parameters
     ----------
@@ -129,7 +195,7 @@ def get_flatmask(subject, height=1024, recache=False):
         Recache the intermediate files? Can resolve some issues but is slower.
     """
     cachedir = db.get_cache(subject)
-    cachefile = os.path.join(cachedir, "flatmask_{h}.npz".format(h=height))
+    cachefile = os.path.join(cachedir, f"flatmask_{height}.npz")
 
     if not os.path.exists(cachefile) or recache:
         mask, extents = _make_flatmask(subject, height=height)
@@ -141,8 +207,8 @@ def get_flatmask(subject, height=1024, recache=False):
 
     return mask, extents
 
-def get_flatcache(subject, xfmname, pixelwise=True, thick=32, sampler='nearest',
-                  recache=False, height=1024, depth=0.5):
+def get_flatcache(subject: str, xfmname: Optional[str], pixelwise: bool=True, thick: int=32, sampler: str='nearest',
+                  recache: bool=False, height: int=1024, depth: float=0.5):
     """
     
     Parameters
@@ -181,15 +247,19 @@ def get_flatcache(subject, xfmname, pixelwise=True, thick=32, sampler='nearest',
             pixmap = _make_vertex_cache(subject, height=height)
         np.savez(cachefile, data=pixmap.data, indices=pixmap.indices, indptr=pixmap.indptr, shape=pixmap.shape)
     else:
-        from scipy import sparse
         npz = np.load(cachefile)
         pixmap = sparse.csr_matrix((npz['data'], npz['indices'], npz['indptr']), shape=npz['shape'])
         npz.close()
 
     if not pixelwise and xfmname is not None:
-        from scipy import sparse
+        from ..mapper import Mapper
         mapper = utils.get_mapper(subject, xfmname, sampler)
-        pixmap = pixmap * sparse.vstack(mapper.masks)
+        # get_mapper isn't typed yet (Mapper's typing PR lands after this one), so
+        # mapper is currently just Any. TODO: once that PR types cortex/mapper,
+        # get_mapper's own return annotation makes this redundant -- remove this
+        # import and assert.
+        assert isinstance(mapper, Mapper)
+        pixmap = cast(sparse.csr_matrix, pixmap * sparse.vstack(mapper.masks))
 
     return pixmap
 
@@ -250,27 +320,30 @@ def _convert_svg_kwargs(kwargs):
         #dash_capstyle # ADD ME?
         #dash_joinstyle # ADD ME?
         )
-    out = dict((svg_style_key_mapping[k], svg_style_value_mapping[k](v)) 
-               for k,v in kwargs.items() if v is not None)
+    out = {svg_style_key_mapping[k]: svg_style_value_mapping[k](v) 
+               for k,v in kwargs.items() if v is not None}
     return out
 
-def _parse_defaults(section):
-    defaults = dict(config.items(section))
-    for k in defaults.keys():
+def _parse_defaults(section: str) -> dict[str, Union[float, list[float], None, str]]:
+    raw = dict(config.items(section))
+    defaults: dict[str, Union[float, list[float], None, str]] = dict(raw)
+    for k, v in raw.items():
         # Convert numbers to floating point numbers
-        if defaults[k][0] in string.digits + '.':
-            if ',' in defaults[k]:
-                defaults[k] = [float(x) for x in defaults[k].split(',')]
+        if v[0] in string.digits + '.':
+            if ',' in v:
+                defaults[k] = [float(x) for x in v.split(',')]
             else:
-                defaults[k] = float(defaults[k])
+                defaults[k] = float(v)
         # Convert 'None' to None
-        if defaults[k] == 'None':
+        if v == 'None':
             defaults[k] = None
         # Special case formatting
         if k=='stroke' or k=='fill':
-            defaults[k] = _color2hex(defaults[k])
-        elif k=='stroke-dasharray' and isinstance(defaults[k], (list,tuple)):
-            defaults[k] = '{}, {}'.format(*defaults[k])
+            defaults[k] = _color2hex(v)
+        elif k=='stroke-dasharray':
+            dasharray = defaults[k]
+            if isinstance(dasharray, (list, tuple)):
+                defaults[k] = '{}, {}'.format(*dasharray)
     return defaults
 
 def _get_fig_and_ax(fig):
@@ -290,7 +363,7 @@ def _get_images(fig):
     """Get all images in a given matplotlib axis"""
     from matplotlib.image import AxesImage
     _, ax = _get_fig_and_ax(fig)
-    images = dict((x.get_label(), x) for x in ax.get_children() if isinstance(x, AxesImage))
+    images = {x.get_label(): x for x in ax.get_children() if isinstance(x, AxesImage)}
     return images
 
 def _get_extents(fig):
@@ -353,7 +426,7 @@ def _make_hatch_image(hatch_data, height, sampler='nearest', hatch_space=4, reca
 
     return hatchim
 
-def _make_flatmask(subject, height=1024):
+def _make_flatmask(subject: str, height: int=1024) -> tuple[npt.NDArray[np.bool_], npt.NDArray[np.floating]]:
     from PIL import Image, ImageDraw
 
     from .. import polyutils
@@ -368,12 +441,11 @@ def _make_flatmask(subject, height=1024):
     draw = ImageDraw.Draw(im)
     draw.polygon(lpts[:,:2].ravel().tolist(), fill=255)
     draw.polygon(rpts[:,:2].ravel().tolist(), fill=255)
-    extents = np.hstack([pts.min(0), pts.max(0)])[[0,3,1,4]]
+    extents: npt.NDArray[np.floating] = np.hstack([pts.min(0), pts.max(0)])[[0,3,1,4]]
 
     return np.array(im).T > 0, extents
 
-def _make_vertex_cache(subject, height=1024):
-    from scipy import sparse
+def _make_vertex_cache(subject: str, height: int=1024) -> sparse.csr_matrix:
     from scipy.spatial import cKDTree
     flat, polys = db.get_surf(subject, "flat", merge=True, nudge=True)
     valid = np.unique(polys)
@@ -388,11 +460,11 @@ def _make_vertex_cache(subject, height=1024):
 
     kdt = cKDTree(flat[valid,:2])
     dist, vert = kdt.query(grid.T[mask.ravel()])
+    vert = np.asarray(vert)
     dataij = (np.ones((len(vert),)), np.array([np.arange(len(vert)), valid[vert]]))
     return sparse.csr_matrix(dataij, shape=(mask.sum(), len(flat)))
 
-def _make_pixel_cache(subject, xfmname, height=1024, thick=32, depth=0.5, sampler='nearest'):
-    from scipy import sparse
+def _make_pixel_cache(subject: str, xfmname: str, height: int=1024, thick: int=32, depth: float=0.5, sampler: str='nearest') -> sparse.csr_matrix:
     from scipy.spatial import Delaunay
     flat, polys = db.get_surf(subject, "flat", merge=True, nudge=True)
     valid = np.unique(polys)
@@ -441,7 +513,7 @@ def _make_pixel_cache(subject, xfmname, height=1024, thick=32, depth=0.5, sample
 
         valid = np.logical_and(valid_p, valid_w)
         vidx = np.nonzero(valid)[0]
-        mapper = sparse.csr_matrix((mask.sum(), np.prod(xfm.shape)))
+        mapper: sparse.csr_matrix = sparse.csr_matrix((mask.sum(), np.prod(xfm.shape)))
         if thick == 1:
             i, j, data = sampclass(piacoords[valid]*depth + wmcoords[valid]*(1-depth), xfm.shape)
             mapper = mapper + sparse.csr_matrix((data / float(thick), (vidx[i], j)),

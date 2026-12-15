@@ -41,18 +41,106 @@ Requirements
 import concurrent.futures
 import contextlib
 import logging
+import os
+import queue
+import shutil
+import tempfile
 import threading
-from typing import Any, Mapping, Optional
+import time
+from typing import Any, Callable, Mapping, Optional, TypeVar
+
+T = TypeVar("T")
 
 import cortex
 from .. import dataset
 
 logger = logging.getLogger(__name__)
 
+#: Chromium flags for software WebGL (SwiftShader) with no GPU or display
+#: server.
+SWIFTSHADER_CHROMIUM_ARGS = [
+    "--enable-webgl",
+    "--use-gl=swiftshader",
+    "--no-sandbox",
+    "--disable-dev-shm-usage",
+]
+
+
+def _wait_for_viewer_loaded(handle, timeout: float = 60.0) -> None:
+    """Block until ``window.viewer.loaded`` resolves in the browser.
+
+    The WebSocket "connect" message fires as soon as the page DOM is ready,
+    but the WebGL viewer's CTM mesh download, parse, and initial render
+    typically take a few more seconds. ``viewer.loaded`` is a jQuery
+    Deferred that resolves at the end of ``setData`` (mriview.js), so polling
+    its ``.state()`` is a faithful "the viewer is ready to be driven"
+    signal that replaces brittle fixed sleeps in callers and tests.
+
+    We bypass the JSProxy attribute machinery and call ``send`` directly so
+    each poll is exactly one WebSocket roundtrip (the JSProxy ``__getattr__``
+    path would issue an extra ``query`` call per poll).
+    """
+    deadline = time.monotonic() + timeout
+    poll_interval = 0.1
+    last_err: Optional[str] = None
+    while time.monotonic() < deadline:
+        try:
+            result = handle.send(
+                method="run", params=["window.viewer.loaded.state", []]
+            )
+        except Exception as exc:
+            last_err = repr(exc)
+            result = None
+        # WebApp.send always wraps its single per-client response in a list;
+        # unpack the leaf so the "resolved"/"pending"/error-dict check below
+        # is straightforward and last_err carries the actual value seen.
+        val = result[0] if isinstance(result, list) and result else result
+        if val == "resolved":
+            return
+        if val is not None:
+            last_err = (
+                str(val.get("error", val)) if isinstance(val, dict) else str(val)
+            )
+        time.sleep(poll_interval)
+    raise RuntimeError(
+        f"Viewer's .loaded deferred did not resolve within {timeout:.0f}s "
+        f"(last response: {last_err!r}). The CTM mesh may have failed to "
+        "download or parse, or mriview.js failed to initialize."
+    )
+
 
 # --------------------------------------------------------------------------- #
 # Helper: run Playwright in a dedicated thread to avoid asyncio conflicts     #
 # --------------------------------------------------------------------------- #
+
+
+#: How often the worker thread calls into Playwright to dispatch queued browser
+#: events; ``browser_errors`` is current to within this interval.
+EVENT_POLL_INTERVAL = 0.25
+
+#: Browser messages that mean WebGL itself failed, as opposed to unrelated
+#: javascript a page may log. Deliberately narrow: a healthy viewer already logs
+#: a console.error for the Leap Motion websocket it cannot reach
+#: (ws://127.0.0.1:6437), so asserting on any error at all fails every run.
+#:
+#: A link failure arrives as a console.error rather than an exception, so
+#: nothing raises and the render comes back blank -- how Vertex2D broke
+#: (gh-714). three.js emits it alongside "gl.VALIDATE_STATUS false" and
+#: "gl.getError() 0"; do not add those. Nothing here calls gl.validateProgram(),
+#: so VALIDATE_STATUS is false for want of a run, and getError() 0 is the
+#: absence of an error. Driver shader-info warnings are excluded likewise.
+WEBGL_FAILURE_PATTERNS = (
+    "THREE.WebGLProgram: Could not initialise shader",
+    "Error creating WebGL context",
+)
+
+
+def filter_webgl_failures(browser_errors: list[str]) -> list[str]:
+    """Return only those browser messages that indicate WebGL itself failed."""
+    return [
+        e for e in browser_errors
+        if any(pattern in e for pattern in WEBGL_FAILURE_PATTERNS)
+    ]
 
 
 class _PlaywrightThread:
@@ -65,16 +153,30 @@ class _PlaywrightThread:
 
     Usage::
 
-        pw_thread = _PlaywrightThread()
+        owns_download_dir = download_dir is None
+    if download_dir is None:
+        download_dir = tempfile.mkdtemp(prefix="pycortex-downloads-")
+    pw_thread = _PlaywrightThread(download_dir=download_dir)
         pw_thread.start(url, timeout=60)   # blocks until page is loaded
         # ... use the pycortex handle (which talks via Tornado, not Playwright) ...
         pw_thread.shutdown()               # tears down browser + playwright
     """
 
-    def __init__(self) -> None:
+    def __init__(self, download_dir: Optional[str] = None) -> None:
         self._ready_future: concurrent.futures.Future[None] = (
             concurrent.futures.Future()
         )
+        # Downloads the page starts -- the animation panel's rendered movies,
+        # the "Save image" button. The listener only queues them and the poll
+        # loop saves them, both on the worker thread: Download.save_as blocks
+        # until the file is complete, which the sync API cannot do from inside
+        # an event callback. Without a directory they are left unsaved.
+        self._download_dir = download_dir
+        self._pending_downloads: list[Any] = []
+        self._downloads: list[str] = []
+        self._downloads_changed = threading.Condition()
+        # Functions queued by run_on_page, run by the poll loop on the worker.
+        self._page_calls: "queue.Queue[tuple[Callable[[Any], Any], concurrent.futures.Future[Any]]]" = queue.Queue()
         self._shutdown_event = threading.Event()
         self._error: Optional[BaseException] = None
         self._thread: Optional[threading.Thread] = None
@@ -131,6 +233,54 @@ class _PlaywrightThread:
         with self._errors_lock:
             return list(self._browser_errors)
 
+    @property
+    def downloads(self) -> list[str]:
+        """Paths of the downloads saved so far, oldest first.  Thread-safe."""
+        with self._downloads_changed:
+            return list(self._downloads)
+
+    def wait_for_download(self, timeout: float = 60.0, count: int = 1) -> str:
+        """Wait until `count` downloads have been saved; return the last one's path.
+
+        Raises
+        ------
+        TimeoutError
+            If fewer than `count` downloads arrive within `timeout` seconds.
+        """
+        deadline = time.monotonic() + timeout
+        with self._downloads_changed:
+            while len(self._downloads) < count:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(
+                        f"Only {len(self._downloads)} of {count} download(s) "
+                        f"arrived within {timeout:.0f} s"
+                    )
+                self._downloads_changed.wait(remaining)
+            return self._downloads[count - 1]
+
+    def run_on_page(self, fn: Callable[[Any], T], timeout: float = 60.0) -> T:
+        """Run ``fn(page)`` on the worker thread and return what it returns.
+
+        Playwright's sync objects belong to the thread that made them, so the
+        page can only be touched from the worker: this hands it `fn` and waits.
+        It is for what the websocket interface cannot do -- clicking an element,
+        dragging with the mouse, taking a screenshot of part of the page.
+
+        Raises
+        ------
+        TimeoutError
+            If `fn` has not finished within `timeout` seconds.
+        """
+        future: "concurrent.futures.Future[T]" = concurrent.futures.Future()
+        self._page_calls.put((fn, future))
+        try:
+            return future.result(timeout=timeout)
+        except concurrent.futures.TimeoutError:
+            raise TimeoutError(
+                f"The page did not finish the call within {timeout:.0f} s"
+            ) from None
+
     def shutdown(self) -> None:
         """Signal the worker to tear down Playwright and wait for it to finish."""
         self._shutdown_event.set()
@@ -155,13 +305,7 @@ class _PlaywrightThread:
         try:
             self._playwright = sync_playwright().start()
             self._browser = self._playwright.chromium.launch(
-                headless=True,
-                args=[
-                    "--enable-webgl",
-                    "--use-gl=swiftshader",
-                    "--no-sandbox",
-                    "--disable-dev-shm-usage",
-                ],
+                headless=True, args=SWIFTSHADER_CHROMIUM_ARGS
             )
             self._page = self._browser.new_page()
 
@@ -169,6 +313,7 @@ class _PlaywrightThread:
             # errors that fire during page load (e.g. WebGL failures).
             self._page.on("pageerror", self._on_pageerror)
             self._page.on("console", self._on_console)
+            self._page.on("download", self._on_download)
 
             self._page.goto(
                 self._url,
@@ -186,7 +331,29 @@ class _PlaywrightThread:
             return
 
         # Keep the thread (and therefore Playwright) alive until shutdown.
-        self._shutdown_event.wait()
+        #
+        # Playwright's sync API dispatches queued events only while something is
+        # calling into it, so parking here for the viewer's lifetime would leave
+        # console messages undelivered until _cleanup(). Poll instead: the cheap
+        # round-trip is what makes Playwright dispatch them.
+        while not self._shutdown_event.wait(EVENT_POLL_INTERVAL):
+            self._save_downloads()
+            self._run_page_calls()
+            try:
+                self._page.evaluate("0")
+            except Exception:
+                # Stop polling, but do not tear the viewer down underneath the
+                # caller: park until shutdown, as this thread did before
+                # polling existed. Falling through to _cleanup() here would
+                # close the browser mid-session, surfacing much later as the
+                # next getImage timing out.
+                logger.warning(
+                    "event polling stopped; browser_errors will no longer "
+                    "update for this viewer",
+                    exc_info=True,
+                )
+                self._shutdown_event.wait()
+                break
         self._cleanup()
 
     # -- Playwright event handlers (called on the worker thread) ---------- #
@@ -195,6 +362,42 @@ class _PlaywrightThread:
         """Listener for uncaught JS exceptions in the browser page."""
         with self._errors_lock:
             self._browser_errors.append(f"[pageerror] {error}")
+
+    def _on_download(self, download: Any) -> None:
+        """Listener for downloads the page starts; the poll loop saves them."""
+        self._pending_downloads.append(download)
+
+    def _save_downloads(self) -> None:
+        """Save queued downloads into the download directory (worker thread)."""
+        while self._pending_downloads:
+            download = self._pending_downloads.pop(0)
+            if self._download_dir is None:
+                continue
+            path = os.path.join(self._download_dir,
+                                os.path.basename(download.suggested_filename))
+            try:
+                download.save_as(path)
+            except Exception:
+                logger.warning("Could not save the download %r",
+                               download.suggested_filename, exc_info=True)
+                continue
+            with self._downloads_changed:
+                self._downloads.append(path)
+                self._downloads_changed.notify_all()
+
+    def _run_page_calls(self) -> None:
+        """Run the functions queued by run_on_page (worker thread)."""
+        while True:
+            try:
+                fn, future = self._page_calls.get_nowait()
+            except queue.Empty:
+                return
+            if not future.set_running_or_notify_cancel():
+                continue
+            try:
+                future.set_result(fn(self._page))
+            except BaseException as exc:  # noqa: BLE001 - handed to the caller
+                future.set_exception(exc)
 
     def _on_console(self, msg: Any) -> None:
         """Listener for console.error / console.warning messages."""
@@ -233,6 +436,7 @@ def headless_viewer(
     viewer_params: Mapping[str, Any],
     *,
     timeout: float = 60.0,
+    download_dir: Optional[str] = None,
 ):
     """Context manager that yields a connected ``JSMixer`` handle rendered in a
     headless Chromium browser.
@@ -248,6 +452,12 @@ def headless_viewer(
     timeout : float
         Seconds to wait for the browser to establish the WebSocket connection
         and for ``server.get_client()`` to return (default: 60).
+    download_dir : str or None
+        Directory that files the page downloads -- a movie rendered by the
+        animation panel, an image from "Save image" -- are saved into, as
+        ``handle._pw_thread.downloads``; ``handle._pw_thread.wait_for_download()``
+        waits for one. Default None, meaning a temporary directory removed when
+        the viewer closes.
 
     Yields
     ------
@@ -295,47 +505,82 @@ def headless_viewer(
     #    does not require a GPU or display server, making it usable in
     #    CI / Docker / notebooks.
     # ------------------------------------------------------------------
-    pw_thread = _PlaywrightThread()
+    owns_download_dir = download_dir is None
+    if download_dir is None:
+        download_dir = tempfile.mkdtemp(prefix="pycortex-downloads-")
+    pw_thread = _PlaywrightThread(download_dir=download_dir)
 
     handle = None
+    # ------------------------------------------------------------------
+    # 3. Begin waiting for the WebSocket "connect" message on a *daemon*
+    #    thread *before* navigating, so we cannot miss it even if the browser
+    #    connects before page.goto() returns.
+    #
+    #    A daemon thread (rather than a ThreadPoolExecutor) is essential here:
+    #    server.get_client() blocks on a threading.Event with no timeout, so if
+    #    the browser never sends "connect" the getter parks forever. An
+    #    executor's worker is non-daemon and concurrent.futures joins every
+    #    worker at interpreter exit -- a parked getter would then wedge the
+    #    whole process at shutdown (observed as a multi-minute CI hang after
+    #    the tests have already finished). Daemon threads are never joined at
+    #    exit, so a stuck getter can never hold the process hostage.
+    # ------------------------------------------------------------------
+    connect_result: dict[str, Any] = {}
+
+    def _await_client() -> None:
+        try:
+            connect_result["handle"] = server.get_client()
+        except BaseException as exc:  # noqa: BLE001 - reported to main thread
+            connect_result["error"] = exc
+
+    client_thread = threading.Thread(
+        target=_await_client, name="headless-await-client", daemon=True
+    )
+
     try:
-        # ------------------------------------------------------------------
-        # 3. Begin waiting for the WebSocket "connect" message in a thread
-        #    *before* navigating, so we cannot miss it even if the browser
-        #    connects before page.goto() returns.
-        # ------------------------------------------------------------------
-        pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
-        fut = pool.submit(server.get_client)
+        client_thread.start()
         try:
             # Launch the browser and navigate.  python_interface.js runs on
             # load and sends "connect" over WebSocket, which unblocks
             # server.get_client().
             pw_thread.start(url, timeout=timeout)
 
-            # Retrieve the handle; it should already be ready by this point,
-            # but the timeout guard surfaces hung state clearly.
-            handle = fut.result(timeout=timeout)
+            # Wait (bounded) for the getter to return; the timeout guard
+            # surfaces hung state clearly instead of blocking indefinitely.
+            client_thread.join(timeout=timeout)
+            if "error" in connect_result:
+                raise connect_result["error"]
+            if "handle" not in connect_result:
+                raise TimeoutError(
+                    f"No WebSocket 'connect' received within {timeout:.0f}s"
+                )
+            handle = connect_result["handle"]
         except Exception as e:
-            fut.cancel()
             browser_errors = pw_thread.browser_errors
             detail = (
                 "\nBrowser errors:\n" + "\n".join(browser_errors)
                 if browser_errors
                 else "\nNo browser errors were captured."
             )
-            pool.shutdown(wait=False, cancel_futures=True)
+            # Unblock the (daemon) getter if it is still parked on the connect
+            # event so it exits promptly rather than lingering across sessions.
+            server.connect.set()
             raise RuntimeError(
                 f"Failed to establish WebSocket connection with headless browser at {url} "
                 f"within {timeout:.0f} seconds. {detail}"
             ) from e
-        else:
-            pool.shutdown(wait=False)
 
         assert not isinstance(handle, list)  # type narrowing to JSMixer
         handle.server = server
         # Expose a live reference so callers can query browser errors at
         # any point during the session (each call returns a fresh snapshot).
         handle._pw_thread = pw_thread
+
+        # Block until the WebGL viewer has finished initializing (CTM mesh
+        # download + parse + first setData). Replaces ad-hoc time.sleep(10)
+        # calls in tests and callers, and shortens the wait when the
+        # browser is faster than the worst-case timeout.
+        _wait_for_viewer_loaded(handle, timeout=timeout)
 
         yield handle
 
@@ -367,3 +612,6 @@ def headless_viewer(
             server.stop()
         except Exception:
             logger.warning("Failed to stop Tornado server", exc_info=True)
+
+        if owns_download_dir:
+            shutil.rmtree(download_dir, ignore_errors=True)

@@ -27,7 +27,7 @@ from .database import db
 from .freesurfer import fs_aseg_dict
 from .options import config
 from .polyutils import Surface
-from .testing_utils import INKSCAPE_VERSION
+from .testing_utils import INKSCAPE_PATH, INKSCAPE_VERSION
 from .volume import anat2epispace
 
 # register_cmap is deprecated in matplotlib > 3.7.0 and replaced by colormaps.register
@@ -106,11 +106,17 @@ def get_ctmpack(subject, types=("inflated",), method="raw", level=0, recache=Fal
 
     Returns
     -------
-    ctmfile :
+    ctmfile : str
+        Path to the generated (or already-cached, if `recache` is False and
+        a matching file already exists) .json ctm pack file for this
+        subject.
     """
     lvlstr = ("%dd" if decimate else "%d")%level
     # Generates different cache files for each combination of disp_layers
-    ctmcache = "%s_[{types}]_{method}_{level}_v3.json"%subject
+    # v4: the ctm now also carries the equivolume vertex areas and the bumpy
+    # flatmap offsets, so packs cached by an older version are missing data the
+    # shaders expect.
+    ctmcache = "%s_[{types}]_{method}_{level}_v4.json"%subject
     ctmcache = ctmcache.format(types=','.join(types),
                                method=method,
                                level=lvlstr)
@@ -143,9 +149,31 @@ def get_ctmmap(subject, **kwargs):
     ----------
     subject : str
         Subject name
-    kwargs : dict
-        Keyword arguments to pass to get_ctmpack. The most relevant keyword for this
-        function is the `method` kwarg (either `mg2` or `raw`).
+    **kwargs
+        Additional keyword arguments are forwarded to `get_ctmpack`:
+
+        types : tuple, optional
+            Surfaces between which to interpolate. Default ("inflated",).
+        method : str, optional
+            Method for computing inverse transforms for labels (determines
+            how labels are displayed on the 3D viewer). One of 'mg2', 'raw'.
+            Default 'raw'.
+        level : int, optional
+            Level-of-detail value used (together with `decimate`) to build a
+            distinct cache filename for the generated ctm pack. Default 0.
+        recache : bool, optional
+            Whether to re-generate .ctm files. Can resolve some errors but
+            takes more time to re-generate cached files. Default False.
+        decimate : bool, optional
+            Whether to decimate the mesh geometry of the hemispheres to
+            reduce file size. Default False.
+        external_svg : str, optional
+            File path for an .svg file containing alternative overlays for
+            the brain viewer. If None, the subject's own overlays.svg file
+            is used.
+        overlays_available : tuple, optional
+            Which overlays in the svg file to include in the viewer. If
+            None, all layers in the relevant svg file are included.
 
     Returns
     -------
@@ -350,6 +378,9 @@ def get_vox_dist(subject, xfmname, surface="fiducial", max_dist=np.inf):
         Name of the subject
     xfmname : str
         Name of the transform
+    surface : str, optional
+        Name of the surface to compute voxel distances to. Default
+        "fiducial".
     max_dist : nonnegative float, optional
         Limit computation to only voxels within `max_dist` mm of the surface.
         Makes computation orders of magnitude faster for high-resolution volumes.
@@ -389,10 +420,17 @@ def get_hemi_masks(subject, xfmname, type='nearest'):
         Name of subject
     xfmname : str
         Name of transform
-    type : str
+    type : str, optional
+        Mapping method to use for projecting between volume and surface
+        space. One of 'nearest', 'trilinear', 'gaussian', 'lanczos',
+        'const_patch_nn', 'const_patch_trilin', 'const_patch_lanczos'.
 
     Returns
     -------
+    masks : list of ndarray
+        Two boolean masks, [left, right], each with the shape of the
+        functional volume for `xfmname`, True where a voxel is covered by
+        that hemisphere's surface vertices.
 
     '''
     return get_mapper(subject, xfmname, type=type).hemimasks
@@ -426,8 +464,36 @@ def add_roi(data, name="new_roi", open_inkscape=True, add_path=True,
     overlay_file : str, optional
         Custom overlays.svg file to use instead of the default one for this
         subject (if not None). Default None.
-    kwargs : dict
-        Passed to cortex.quickflat.make_png
+    **kwargs
+        Additional keyword arguments are forwarded to
+        `cortex.quickflat.make_png` (note that `height`, `with_rois`, and
+        `with_labels` are already set by this function and cannot be
+        overridden):
+
+        recache : bool, optional
+            Whether to re-generate intermediate files. Takes longer to plot
+            this way, but can resolve some errors.
+        pixelwise : bool, optional
+            Use pixel-wise mapping.
+        sampler : str, optional
+            Name of sampling function used to sample underlying volume data.
+        bgcolor : matplotlib colorspec, optional
+            Color of background of image. `None` (default) gives
+            transparent background.
+        dpi : int, optional
+            DPI of the generated image.
+
+        Further keyword arguments accepted by `make_png`'s own `**kwargs`
+        (forwarded on to `cortex.quickflat.make_figure`, e.g. `depth`,
+        `with_colorbar`, `with_borders`, `with_dropout`, `with_curvature`,
+        `linewidth`, `linecolor`, `roifill`, `shadow`, `labelsize`,
+        `labelcolor`, `cutout`) are also accepted here.
+
+    Returns
+    -------
+    returncode : int or None
+        If `open_inkscape` is True, the return code from launching Inkscape
+        (via `subprocess.call`). If `open_inkscape` is False, returns None.
     """
     import subprocess as sp
 
@@ -445,7 +511,7 @@ def add_roi(data, name="new_roi", open_inkscape=True, add_path=True,
     svg.rois.add_shape(name, binascii.b2a_base64(fp.read()).decode('utf-8'), add_path)
 
     if open_inkscape:
-        inkscape_cmd = config.get('dependency_paths', 'inkscape')
+        inkscape_cmd = INKSCAPE_PATH
         if LooseVersion(INKSCAPE_VERSION) < LooseVersion('1.0'):
             cmd = [inkscape_cmd, '-f', svg.svgfile]
         else:
@@ -631,6 +697,12 @@ def get_aseg_mask(subject, aseg_name, xfmname=None, order=1, threshold=None, **k
         Threshold value for aseg mask. If None, function returns result of spline
         interpolation of mask as transformed to functional space (will have continuous
         float values from 0-1)
+    **kwargs
+        Currently non-functional: these are forwarded to
+        `cortex.volume.anat2epispace`, but that function's signature only
+        accepts `anatdata`, `subject`, `xfmname`, and `order` (all already
+        supplied explicitly above), so passing anything here raises
+        `TypeError`.
 
     Returns
     -------
@@ -781,8 +853,8 @@ def get_roi_masks(subject, xfmname, roi_list=None, gm_sampler='cortical', split_
                 raise KeyError("Requested ROI {} not found in overlays.svg!".format(key))
             else:
                 roi_verts = get_roi_verts(subject, roi=None, mask=use_mapper, overlay_file=overlay_file)
-                missing = [r for r in roi_list if not r in roi_verts.keys()+['Cortex']]
-                roi_verts = dict((roi, verts) for roi, verts in roi_verts.items() if roi in roi_list)
+                missing = [r for r in roi_list if not r in list(roi_verts.keys())+['Cortex']]
+                roi_verts = {roi: verts for roi, verts in roi_verts.items() if roi in roi_list}
                 roi_list = list(set(roi_list)-set(missing))
                 print('Requested ROI(s) {} not found in overlays.svg!'.format(missing))
     # Get (a) indices for nearest vertex to each voxel
@@ -811,12 +883,12 @@ def get_roi_masks(subject, xfmname, roi_list=None, gm_sampler='cortical', split_
             vert_in_scan = np.hstack([np.array((m>0).sum(1)).flatten() for m in mapper.masks])
             vert_in_scan = vert_in_scan[roi_verts[roi]]
         elif use_cortex_mask:
-            vox_in_roi = np.in1d(vox_idx.flatten(), roi_verts[roi]).reshape(vox_idx.shape)
+            vox_in_roi = np.isin(vox_idx, roi_verts[roi])
             roi_voxels[roi] = vox_in_roi & cortex_mask
             # This is not accurate... because vox_idx only contains the indices of the *nearest*
             # vertex to each voxel, it excludes many vertices. I can't think of a way to compute
             # this accurately for non-mapper gm_samplers for now... ML 2017.07.14
-            vert_in_scan = np.in1d(roi_verts[roi], vox_idx[cortex_mask])
+            vert_in_scan = np.isin(roi_verts[roi], vox_idx[cortex_mask])
         # Compute ROI coverage
         pct_coverage[roi] = vert_in_scan.mean() * 100
         if use_mapper:
@@ -895,7 +967,10 @@ def get_dropout(subject: str, xfmname: str, power: float = 20):
         Name of subject
     xfmname : str
         Name of transform
-    power :
+    power : float, optional
+        Exponent applied to the normalized (inverted) signal intensity;
+        larger values make the dropout mask more conservative (only the
+        lowest-signal voxels are marked as dropout). Default 20.
 
     Returns
     -------
@@ -924,18 +999,15 @@ def make_movie(stim, outfile, fps=15, size="640x480"):
 
     Parameters
     ----------
-    stim :
-
+    stim : str
+        Path to the input image sequence or video file (ffmpeg `-i` input).
     outfile : str
-
+        Path (without extension) to write the output movie to; ".ogv" is
+        appended.
     fps : float
         refresh rate of the stimulus
     size : str
         resolution of the movie out
-
-    Returns
-    -------
-
     """
     import shlex
     import subprocess as sp
@@ -944,7 +1016,9 @@ def make_movie(stim, outfile, fps=15, size="640x480"):
     sp.call(shlex.split(fcmd))
 
 def vertex_to_voxel(subject):  # Am I deprecated in favor of mappers??? Maybe?
-    """
+    """For each functional voxel, find the index of the nearest surface
+    vertex, considering the fiducial, white matter, and pial surfaces.
+
     Parameters
     ----------
     subject : str
@@ -952,6 +1026,11 @@ def vertex_to_voxel(subject):  # Am I deprecated in favor of mappers??? Maybe?
 
     Returns
     -------
+    all_verts : ndarray (z, y, x)
+        Array with the same shape as the reference image for the subject's
+        identity transform, containing for each voxel the index of the
+        closest vertex on any of the fiducial, white matter, or pial
+        surfaces.
     """
     max_thickness = db.get_surfinfo(subject, "thickness").data.max()
 
@@ -1153,7 +1232,7 @@ def get_cmap(name):
     cmapdir = config.get('webgl', 'colormaps')
     colormaps = os.listdir(cmapdir)
     colormaps = sorted([c for c in colormaps if '.png' in c])
-    colormaps = dict((c[:-4], os.path.join(cmapdir, c)) for c in colormaps)
+    colormaps = {c[:-4]: os.path.join(cmapdir, c) for c in colormaps}
     if name in colormaps:
         I = plt.imread(colormaps[name])
         cmap = colors.ListedColormap(np.squeeze(I), name=name)
@@ -1165,7 +1244,7 @@ def get_cmap(name):
         try:
             cmap = plt.cm.get_cmap(name)
         except:
-            raise Exception('Unkown color map!')
+            raise Exception('Unknown color map!')
     return cmap
 
 def add_cmap(cmap, name, cmapdir=None):
@@ -1227,9 +1306,13 @@ def download_subject(subject_id='fsaverage', url=None, pycortex_store=None,
             "the subject again.".format(subject_id))
         return
     # Map codes to URLs; more coming eventually
-    id_to_url = dict(
-        fsaverage='https://ndownloader.figshare.com/files/17827577?private_link=4871247dce31e188e758',
-    )
+    id_to_url = {
+        'fsaverage': 'https://ndownloader.figshare.com/files/17827577?private_link=4871247dce31e188e758',
+        # HCP fs_LR 32k pycortex subject (derived from HCP S1200 group-average
+        # Open Access surfaces; see cortex.hcp). The tarball contains a
+        # top-level ``32k_fs_LR/`` directory.
+        '32k_fs_LR': 'https://ndownloader.figshare.com/files/66442049',
+    }
     if url is None:
         if subject_id not in id_to_url:
             raise ValueError('Unknown subject_id!')

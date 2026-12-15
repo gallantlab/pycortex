@@ -1,12 +1,84 @@
 var mriview = (function(module) {
     var grid_shapes = [null, [1,1], [2, 1], [3, 1], [2, 2], [2, 2], [3, 2], [3, 2]];
-    module.Viewer = function(figure, opts) {
-        opts = opts || {};
-        // Per-instance prefix for stamped template element IDs. Empty in single-viewer
-        // mode; set to e.g. "p0_" by show_multi so multiple viewers can coexist on
-        // one page without ID collisions.
-        this._idPrefix = opts.idPrefix || '';
 
+    // Returns true iff every VolumeData entry in `dataview.data` shares the
+    // same shape, mosaic, and numslices, AND every dim's transform matches
+    // dim0's. The hover/click value readout for 2D volume views computes
+    // mouse_index from dim0's voxel coordinate (via picker.xfm = dim0 xfm)
+    // and reuses it across all dims; that is only correct when both shape/
+    // mosaic AND the transforms match. Python-side Volume2D enforces matching
+    // xfmname (so xfms agree); dataset.makeFrom can pair volumes with
+    // matching shape but different transforms — bail out in that case.
+    module.volumeGeomsMatch = function (dataview) {
+        var data = dataview && dataview.data;
+        if (!data || data.length < 2) return true;
+        var d0 = data[0];
+        for (var i = 1; i < data.length; i++) {
+            var di = data[i];
+            if (!d0.shape || !di.shape || !d0.mosaic || !di.mosaic) return false;
+            if (d0.shape[0] !== di.shape[0] || d0.shape[1] !== di.shape[1]) return false;
+            if (d0.mosaic[0] !== di.mosaic[0] || d0.mosaic[1] !== di.mosaic[1]) return false;
+            if (d0.numslices !== di.numslices) return false;
+        }
+        // For 2D volume dataviews, dataview.xfm is [xfm_dim0, xfm_dim1, ...];
+        // each entry is a flat 16-element array. (For 1D the xfm is itself a
+        // flat 16-element array, no per-dim entries to compare — handled by
+        // the early return above.)
+        var xfm = dataview.xfm;
+        if (Array.isArray(xfm) && xfm.length === data.length && Array.isArray(xfm[0])) {
+            var x0 = xfm[0];
+            for (var j = 1; j < xfm.length; j++) {
+                var xj = xfm[j];
+                if (!Array.isArray(xj) || xj.length !== x0.length) return false;
+                for (var k = 0; k < x0.length; k++) {
+                    if (x0[k] !== xj[k]) return false;
+                }
+            }
+        }
+        return true;
+    };
+
+    // Values of every channel of a vertex dataview (1 for 1D, 2 for 2D) at the
+    // picked vertex `coords`, as returned by Viewer.getCoords. Shared by the
+    // hover and click readouts.
+    module.vertexValues = function (dataview, coords) {
+        var hemiIdx = (coords.hemi == 'left') ? 0 : 1;
+        // Map the picked vertex through the subject's indexMap.
+        // dim1 and dim2 share subject for 2D views (server-side).
+        var subject = dataview.data[0].subject;
+        var indexMap = subjects[subject].hemis[coords.hemi].indexMap;
+        var vertex = indexMap[coords.vertex];
+        return dataview.data.map(function (d) {
+            // NaN was replaced by 0 in the GPU buffer (dataset.js); report
+            // NaN from the mask instead of a fake 0.
+            if (d.nanmasks !== undefined && d.nanmasks.length > 0 &&
+                d.nanmasks[0][hemiIdx].array[vertex] < 0.5)
+                return NaN;
+            return d.verts[0][hemiIdx].array[vertex];
+        });
+    };
+
+    // Returns true iff every entry in `data` has the per-frame buffers the
+    // hover/click handlers need (verts for vertex data, textures for
+    // volume data). Loading is async — the dataview's `loaded` deferred
+    // can resolve a tick before all child VertexData/VolumeData buffers
+    // are populated, and the setData refire fires inside that window.
+    module.dataBuffersReady = function (data) {
+        if (!data || data.length === 0) return false;
+        for (var i = 0; i < data.length; i++) {
+            var d = data[i];
+            if (d.mosaic !== undefined) {
+                // textures is a sparse Array(frames): length is fixed, so
+                // check that frame 0 (what hover/click read) has arrived
+                if (!d.textures || d.textures[0] === undefined) return false;
+            } else {
+                if (!d.verts || d.verts.length === 0) return false;
+            }
+        }
+        return true;
+    };
+
+    module.Viewer = function(figure) {
         jsplot.Axes.call(this, figure);
 
         //mix function to attach to surface when it's added
@@ -19,44 +91,37 @@ var mriview = (function(module) {
             this.controls.allowTilt = evt.value;
         }.bind(this);
 
-        //Initialize all the html (with per-instance ID prefix when in multi-viewer mode)
-        module.stampTemplate(this.object, "#mriview_html", this._idPrefix);
+        //the lights are children of the camera, so the surface has to ask the
+        //viewer to switch lighting modes for it
+        this._lighting = function(evt){
+            this.setTopLeftLighting(evt.topleft);
+        }.bind(this);
 
-        //Catalog the available colormaps. Each viewer owns its own
-        //THREE.Texture instances because Three.js textures are bound to the
-        //first WebGLRenderer that uploads them; sharing them across viewers'
-        //renderers triggers "object does not belong to this context" errors.
-        //Keys are stored UNPREFIXED so dataset.js / select2 lookups by the
-        //original cmap name (e.g. "RdBu_r") still work for both viewers.
-        this.colormaps = {};
-        var prefix = this._idPrefix;
-        var viewerCmaps = this.colormaps;
+        //Initialize all the html
+        $(this.object).html($("#mriview_html").html())
+
+        //Catalog the available colormaps
         $(this.object).find(".cmap img").each(function() {
             var tex = new THREE.Texture(this);
             tex.minFilter = THREE.LinearFilter;
             tex.magFilter = THREE.LinearFilter;
-            tex.premultiplyAlpha = false;
+            // Premultiply alpha on upload so the shader's premultiplied-over
+            // composite (gl_FragColor = vColor + (1-α)·cColor in shaderlib.js)
+            // produces the correct α·rgb + (1-α)·bg result when sampling
+            // alpha-bearing colormaps (e.g. RdBu_r_alpha, fire_alpha). For
+            // non-alpha cmaps every row has α=255, so premultiplication is a
+            // no-op. Without this, alpha-cmap-rendered Vertex2D/Volume2D
+            // foregrounds clip toward white instead of fading to the
+            // curvature underlay (companion fix to issue #631 for the LUT
+            // texture path).
+            tex.premultiplyAlpha = true;
             tex.flipY = true;
             tex.needsUpdate = true;
-            var pid = this.parentNode.id;
-            var name = (prefix && pid.indexOf(prefix) === 0) ? pid.slice(prefix.length) : pid;
-            viewerCmaps[name] = tex;
+            colormaps[this.parentNode.id] = tex;
         });
-        // Bridge the per-viewer registry to the global `colormaps` symbol that
-        // legacy callers still read (dataset.js's fromJSON / setColormap and
-        // figure.js's select2 templateResult). New code in this file resolves
-        // colormaps via `viewer.colormaps` directly; this assignment exists
-        // ONLY so those legacy synchronous lookups land in the right viewer's
-        // dict during that viewer's addData/setData/UI handlers. Each viewer's
-        // entry point calls `_activateColormaps` to re-alias just before the
-        // legacy code runs, so the window between alias and lookup is the
-        // current synchronous task — no async path observes a stale alias.
-        // A cleaner design would thread the registry explicitly through
-        // dataset.js + figure.js; deferred until the multi-viewer feature
-        // lands so the diff stays bounded.
-        window.colormaps = this.colormaps;
+        window.colormaps = colormaps
 
-        this.canvas = this.$id("brain");
+        this.canvas = $(this.object).find("#brain");
         jsplot.Axes3D.call(this, figure);
 
         this.surfs = [];
@@ -66,7 +131,16 @@ var mriview = (function(module) {
         this.loaded = $.Deferred().done(function() {
             //this.schedule();
             this.resize();
-            this.$id("ctmload").hide();
+            // Start the flat target at the middle of the flatmap, where
+            // quickflat centres it, rather than at the controls' built-in
+            // guess (y = -60: close for S1, wrong for other subjects). Kept as
+            // the fallback when there is no flatmap to measure.
+            // Measured in the flat view's pose, since the surface is not flat
+            // yet.
+            var framing = this.flatFraming(undefined, this.flatViewBBox());
+            if (framing !== null)
+                this.controls.setFlatTarget(framing.target);
+            $(this.object).find("#ctmload").hide();
             this.canvas.css("opacity", 1);
             this.object.appendChild(this.controls.twodbutton[0]);
             this.controls.twodbutton.click(function(){
@@ -99,13 +173,6 @@ var mriview = (function(module) {
     module.Viewer.prototype = Object.create(jsplot.Axes3D.prototype);
     THREE.EventDispatcher.prototype.apply(module.Viewer.prototype);
     module.Viewer.prototype.constructor = module.Viewer;
-
-    // Scoped ID lookup: returns a jQuery wrapper around the per-viewer prefixed ID
-    // inside this viewer's DOM container. In single-viewer mode (prefix='') this
-    // is equivalent to $('#name').
-    module.Viewer.prototype.$id = function(name) {
-        return $(this.object).find('#' + this._idPrefix + name);
-    };
 
     module.Viewer.prototype.drawView = function(scene, idx) {
         if (this.surfs[idx].prerender !== undefined)
@@ -233,14 +300,13 @@ var mriview = (function(module) {
     //     }.bind(this));
     // };
 
-    // Make this viewer's colormaps the active global so global lookups in
-    // dataset.js / figure.js / setColormap UI handlers hit the right textures.
-    module.Viewer.prototype._activateColormaps = function() {
-        window.colormaps = this.colormaps;
-    };
-
     module.Viewer.prototype.addData = function(data) {
-        this._activateColormaps();
+        //Accept the raw metadata package sent by the python interface
+        //(see JSMixer.addData in cortex/webgl/view.py). It is recognizable
+        //by its "images" key, and has to be turned into DataView objects
+        //(which also registers the new BrainData in dataset.brains).
+        if (!(data instanceof Array) && data.images !== undefined)
+            data = dataset.fromJSON(data);
         if (!(data instanceof Array))
             data = [data];
 
@@ -284,23 +350,28 @@ var mriview = (function(module) {
     };
 
     module.Viewer.prototype.setData = function(name) {
-        var viewer = this;
-        this._activateColormaps();
 
-        // blur any selected input elements (use bare names; resolved via viewer.$id)
+        // Hide any previously displayed hover/click values immediately. They
+        // refer to the OLD dataview; we will re-fire them against the NEW
+        // dataview once it has loaded (see this.active.loaded.done() below).
+        // Without this transient hide, a stale number is briefly visible
+        // during the (sometimes slow) load of the new dataset.
+        $('#mouseover_value').css('display', 'none')
+        $('#picked_value').css('display', 'none')
+
+        // blur any selected input elements
         let ids = [
-            ['vmin', 'vmin-input'],
-            ['vmax', 'vmax-input'],
-            ['xd-vmin', 'xd-vmin-input'],
-            ['xd-vmax', 'xd-vmax-input'],
-            ['yd-vmin', 'yd-vmin-input'],
-            ['yd-vmax', 'yd-vmax-input'],
+            ['#vmin', '#vmin-input'],
+            ['#vmax', '#vmax-input'],
+            ['#xd-vmin', '#xd-vmin-input'],
+            ['#xd-vmax', '#xd-vmax-input'],
+            ['#yd-vmin', '#yd-vmin-input'],
+            ['#yd-vmax', '#yd-vmax-input'],
         ]
-        for (let pair of ids) {
-            viewer.$id(pair[0]).css('display', 'block')
-            var inputJq = viewer.$id(pair[1]);
-            inputJq.css('display', 'none')
-            if (inputJq.length) inputJq[0].blur()
+        for (let displayIdInputId of ids) {
+            $(displayIdInputId[0]).css('display', 'block')
+            $(displayIdInputId[1]).css('display', 'none')
+            document.getElementById(displayIdInputId[1].slice(1)).blur()
         }
 
         if (name instanceof Array) {
@@ -327,6 +398,7 @@ var mriview = (function(module) {
         for (var i = 0; i < this.surfs.length; i++) {
             this.active.removeEventListener("update", this.surfs[i]._update);
             this.active.removeEventListener("attribute", this.surfs[i]._attrib);
+            this.active.removeEventListener("frameloaded", this._schedule_frame);
         }
         //set the new active data and update shaders for all surfaces
         this.active = this.dataviews[name];
@@ -343,12 +415,36 @@ var mriview = (function(module) {
                 this.surfs[i].update(this.active);
                 this.active.addEventListener("update", this.surfs[i]._update);
                 this.active.addEventListener("attribute", this.surfs[i]._attrib);
+                if (!this._schedule_frame)
+                    this._schedule_frame = this.schedule.bind(this);
+                this.active.addEventListener("frameloaded", this._schedule_frame);
             }
         }
         this.active.loaded.done(function() {
             this.active.set();
             // Register event for dataset switching
-            this.dispatchEvent({type:"setData", name:this.active.name});            
+            this.dispatchEvent({type:"setData", name:this.active.name});
+            // Push the new dataview into each surface (shaders + picker xfm)
+            // before re-firing hover/click. drawView normally does this on
+            // the next render frame, but pick() needs the picker's xfm to
+            // already match the new dataview — otherwise a vertex→volume
+            // switch picks with the prior (vertex-view, NaN) transform.
+            for (var i = 0; i < this.surfs.length; i++) {
+                if (this.surfs[i].apply !== undefined)
+                    this.surfs[i].apply(this.active);
+            }
+            // Re-fire hover and click indicators so the displayed values
+            // reflect the newly-active dataview at the same screen positions
+            // (see _lastHoverEvent / _lastPickEvt cached by the handlers).
+            if (this._lastHoverEvent) {
+                $("#brain").trigger($.Event('mousemove', {
+                    clientX: this._lastHoverEvent.clientX,
+                    clientY: this._lastHoverEvent.clientY,
+                }));
+            }
+            if (this._lastPickEvt) {
+                this.pick({x: this._lastPickEvt.x, y: this._lastPickEvt.y});
+            }
         }.bind(this));
 
         // var surf, scene, grid = grid_shapes[this.active.data.length];
@@ -364,53 +460,52 @@ var mriview = (function(module) {
 
         //Show or hide the colormap for raw / non-raw dataviews
         if (this.active.data[0].raw) {
-            viewer.$id("color_fieldset").fadeTo(0.15, 0);
+            $("#color_fieldset").fadeTo(0.15, 0);
         } else {
-            viewer.$id("color_fieldset").fadeTo(0.15, 1);
+            $("#color_fieldset").fadeTo(0.15, 1);
         }
 
         // // // // // // // // // // // // // // // // // // // // // // // //
         // start colorlegend code
 
-        // Pull from the per-viewer registry rather than `window.colormaps`,
-        // which is a re-aliased shim for legacy callers (dataset.js,
-        // figure.js) and could otherwise point at a different viewer's dict.
         function get1dColormaps () {
-            let registry = viewer.colormaps;
-            let out = {};
-            for (let name of Object.keys(registry)) {
-                if (registry[name].image.height == 1) {
-                    out[name] = registry[name];
+            let colormaps1d = {}
+            for (let colormap of Object.keys(window.colormaps)) {
+                if (colormaps[colormap].image.height == 1) {
+                    colormaps1d[colormap] = colormaps[colormap]
                 }
             }
-            return out;
+            return colormaps1d
         }
 
         function get2dColormaps () {
-            let registry = viewer.colormaps;
-            let out = {};
-            for (let name of Object.keys(registry)) {
-                if (registry[name].image.height > 1) {
-                    out[name] = registry[name];
+            let colormaps2d = {}
+            for (let colormap of Object.keys(window.colormaps)) {
+                if (colormaps[colormap].image.height > 1) {
+                    colormaps2d[colormap] = colormaps[colormap]
                 }
             }
-            return out;
+            return colormaps2d
         }
 
-        // Scope the select-element queries to this viewer's DOM root so a
-        // 1d/2d swap on viewer 0 doesn't reach into viewer 1's dropdown
-        // (and vice versa). `colormaps` here is the parameter, shadowing
-        // any outer reference.
         function setColorOptions (colormaps) {
-            let $select = $(viewer.object).find('.colorlegend-select');
-            $select.find('option').remove();
-            let selectElement = $select[0];
-            if (!selectElement) return;
-            for (let name of Object.keys(colormaps).sort()) {
-                let optionElement = document.createElement('option');
-                optionElement.setAttribute('value', name);
-                optionElement.innerText = name;
-                selectElement.appendChild(optionElement);
+
+            // clear current options
+            let options = $('.colorlegend-select option')
+            for (let key in Object.keys(options)) {
+                let option = options[key]
+                if (option) {
+                    option.remove()
+                }
+            }
+
+            // add new options
+            let selectElement = $('.colorlegend-select')[0]
+            for (let colormap of Object.keys(colormaps).sort()) {
+                let optionElement = document.createElement('option')
+                optionElement.setAttribute('value', colormap)
+                optionElement.innerText = colormap
+                selectElement.appendChild(optionElement)
             }
         }
 
@@ -422,19 +517,18 @@ var mriview = (function(module) {
         }
 
         function setColorOptionsByDim(dims) {
-            var $cl = viewer.$id('colorlegend');
             if (dims === 1) {
-                $cl.removeClass('colorlegend-2d')
-                $cl.removeClass('colorlegend-3d')
+                $('#colorlegend').removeClass('colorlegend-2d')
+                $('#colorlegend').removeClass('colorlegend-3d')
                 setColorOptions(get1dColormaps())
             } else if (dims === 2) {
-                $cl.removeClass('colorlegend-3d')
-                $cl.addClass('colorlegend-2d')
+                $('#colorlegend').removeClass('colorlegend-3d')
+                $('#colorlegend').addClass('colorlegend-2d')
                 setColorOptions(get2dColormaps())
             } else if (dims === 3) {
                 console.log('rgb detected')
-                $cl.removeClass('colorlegend-2d')
-                $cl.addClass('colorlegend-3d')
+                $('#colorlegend').removeClass('colorlegend-2d')
+                $('#colorlegend').addClass('colorlegend-3d')
             } else {
                 console.log('unknown case: dims=' + dims)
             }
@@ -467,49 +561,48 @@ var mriview = (function(module) {
             return cleaned
         }
 
-        let imageData = viewer.$id(this.active.cmapName).find('img')[0].src
+        var viewer = this
 
-        viewer.$id('colorlegend-colorbar').attr('src', imageData);
-        var $cmapSelect = $(viewer.object).find('.colorlegend-select');
-        $cmapSelect.val(this.active.cmapName).trigger('change');
+        let imageData = $('#' + this.active.cmapName + ' img')[0].src
+
+        $('#colorlegend-colorbar').attr('src', imageData);
+        $('.colorlegend-select').val(this.active.cmapName).trigger('change');
 
         // displaycolor limits
         if (dims === 1) {
-            viewer.$id('vmin').text(cleanNumber(viewer.active.vmin[0]['value'][0]));
-            viewer.$id('vmax').text(cleanNumber(viewer.active.vmax[0]['value'][0]));
+            $('#vmin').text(cleanNumber(viewer.active.vmin[0]['value'][0]));
+            $('#vmax').text(cleanNumber(viewer.active.vmax[0]['value'][0]));
         } else if (dims === 2) {
-            viewer.$id('xd-vmin').text(cleanNumber(viewer.active.vmin[0]['value'][0], 3, true));
-            viewer.$id('xd-vmax').text(cleanNumber(viewer.active.vmax[0]['value'][0], 3, true));
-            viewer.$id('yd-vmin').text(cleanNumber(viewer.active.vmin[0]['value'][1], 3, true));
-            viewer.$id('yd-vmax').text(cleanNumber(viewer.active.vmax[0]['value'][1], 3, true));
+            $('#xd-vmin').text(cleanNumber(viewer.active.vmin[0]['value'][0], 3, true));
+            $('#xd-vmax').text(cleanNumber(viewer.active.vmax[0]['value'][0], 3, true));
+            $('#yd-vmin').text(cleanNumber(viewer.active.vmin[0]['value'][1], 3, true));
+            $('#yd-vmax').text(cleanNumber(viewer.active.vmax[0]['value'][1], 3, true));
         }
 
-        $cmapSelect.off('select2:open')
-        $cmapSelect.on('select2:open', function (e) {
+        $('.colorlegend-select').off('select2:open')
+        $('.colorlegend-select').on('select2:open', function (e) {
             window.colorlegendOpen = true
         });
 
-        $cmapSelect.off('select2:opening')
-        $cmapSelect.on('select2:opening', function (e) {
+        $('.colorlegend-select').off('select2:opening')
+        $('.colorlegend-select').on('select2:opening', function (e) {
             setColorOptionsByDim(dims)
         });
-        $cmapSelect.off('select2:close')
-        $cmapSelect.on('select2:close', function (e) {
+        $('.colorlegend-select').off('select2:close')
+        $('.colorlegend-select').on('select2:close', function (e) {
             window.colorlegendOpen = false
         });
 
-        $cmapSelect.off('select2:select')
-        $cmapSelect.on('select2:select', function (e) {
+        $('.colorlegend-select').off('select2:select')
+        $('.colorlegend-select').on('select2:select', function (e) {
             var cmapName = e.params.data.id;
             viewer.active.cmapName = cmapName;
             viewer.active.setColormap(cmapName);
             viewer.schedule();
-            viewer.$id('colorlegend-colorbar').attr('src', viewer.colormaps[cmapName].image.currentSrc);
+            $('#colorlegend-colorbar').attr('src', colormaps[cmapName].image.currentSrc);
         });
 
-        // textTarget may be a jQuery object (from setWheel/setClick callers) or a
-        // selector string. $(textTarget) handles both.
-        function submitVmin(newVal, dim, textTarget, decimals) {
+        function submitVmin(newVal, dim, textId, decimals) {
             if (!decimals) {
                 decimals = 3
             }
@@ -520,12 +613,12 @@ var mriview = (function(module) {
 
             if ($.isNumeric(newVal)) {
                 viewer.active.setvmin(newVal, dim);
-                $(textTarget).text(cleanNumber(newVal, decimals--));
+                $(textId).text(cleanNumber(newVal, decimals--));
                 viewer.schedule();
             }
         }
 
-        function submitVmax(newVal, dim, textTarget, decimals) {
+        function submitVmax(newVal, dim, textId, decimals) {
             if (!decimals) {
                 decimals = 3
             }
@@ -536,7 +629,7 @@ var mriview = (function(module) {
 
             if ($.isNumeric(newVal)) {
                 viewer.active.setvmax(newVal, dim);
-                $(textTarget).text(cleanNumber(newVal, decimals));
+                $(textId).text(cleanNumber(newVal, decimals));
                 viewer.schedule();
             }
         }
@@ -546,11 +639,10 @@ var mriview = (function(module) {
             'vmax': submitVmax,
         }
 
-        // new wheel functions (`id` here is a bare ID name; resolved via viewer.$id)
+        // new wheel functions
         function setWheelFunctions (side, id, dim) {
-            var $el = viewer.$id(id);
-            $el.off('wheel')
-            $el.on('wheel', function (e) {
+            $(id).off('wheel')
+            $(id).on('wheel', function (e) {
                 let currentVal = parseFloat(viewer.active[side][0]['value'][dim]);
                 let newVal;
                 let step = 0.25;
@@ -576,46 +668,43 @@ var mriview = (function(module) {
                         newVal = currentVal - step;
                     }
                 }
-                submitFunctions[side](newVal, dim, $el);
+                submitFunctions[side](newVal, dim, id);
             });
         }
 
-        setWheelFunctions('vmin', 'vmin', 0)
-        setWheelFunctions('vmax', 'vmax', 0)
-        setWheelFunctions('vmin', 'xd-vmin', 0)
-        setWheelFunctions('vmax', 'xd-vmax', 0)
-        setWheelFunctions('vmin', 'yd-vmin', 1)
-        setWheelFunctions('vmax', 'yd-vmax', 1)
+        setWheelFunctions('vmin', '#vmin', 0)
+        setWheelFunctions('vmax', '#vmax', 0)
+        setWheelFunctions('vmin', '#xd-vmin', 0)
+        setWheelFunctions('vmax', '#xd-vmax', 0)
+        setWheelFunctions('vmin', '#yd-vmin', 1)
+        setWheelFunctions('vmax', '#yd-vmax', 1)
 
         function setClickFunctions (side, textId, inputId, dim, decimals) {
-            var $text = viewer.$id(textId);
-            var $input = viewer.$id(inputId);
-
             function enterFunction () {
-                $text.css('display', 'none');
-                $input.val(cleanNumber(viewer.active[side][0]['value'][dim], decimals, true));
-                $input.css('display', 'block');
-                $input.focus();
+                $(textId).css('display', 'none');
+                $(inputId).val(cleanNumber(viewer.active[side][0]['value'][dim], decimals, true));
+                $(inputId).css('display', 'block');
+                $(inputId).focus();
             }
 
             function leaveFunction () {
-                $input.css('display', 'none');
-                $text.css('display', 'block');
-                submitFunctions[side]($input.val(), dim, $text, decimals);
+                $(inputId).css('display', 'none');
+                $(textId).css('display', 'block');
+                submitFunctions[side]($(inputId).val(), dim, textId, decimals);
             }
 
-            $text.on('click', enterFunction);
-            $input.off();
-            $input.on('blur', leaveFunction);
-            $input.on('keyup', function (e) { if (e.keyCode === 13) leaveFunction() });
+            $(textId).on('click', enterFunction);
+            $(inputId).off();
+            $(inputId).on('blur', leaveFunction);
+            $(inputId).on('keyup', function (e) { if (event.keyCode === 13) leaveFunction() });
         }
 
-        setClickFunctions('vmin', 'vmin', 'vmin-input', 0)
-        setClickFunctions('vmax', 'vmax', 'vmax-input', 0)
-        setClickFunctions('vmin', 'xd-vmin', 'xd-vmin-input', 0, 3)
-        setClickFunctions('vmax', 'xd-vmax', 'xd-vmax-input', 0, 3)
-        setClickFunctions('vmin', 'yd-vmin', 'yd-vmin-input', 1, 3)
-        setClickFunctions('vmax', 'yd-vmax', 'yd-vmax-input', 1, 3)
+        setClickFunctions('vmin', '#vmin', '#vmin-input', 0)
+        setClickFunctions('vmax', '#vmax', '#vmax-input', 0)
+        setClickFunctions('vmin', '#xd-vmin', '#xd-vmin-input', 0, 3)
+        setClickFunctions('vmax', '#xd-vmax', '#xd-vmax-input', 0, 3)
+        setClickFunctions('vmin', '#yd-vmin', '#yd-vmin-input', 1, 3)
+        setClickFunctions('vmax', '#yd-vmax', '#yd-vmax-input', 1, 3)
 
         // end colorlegend code
         // // // // // // // // // // // // // // // // // // // // // // // //
@@ -623,10 +712,8 @@ var mriview = (function(module) {
 
 
         var defers = [];
-        // Prefer the per-viewer Surface registry (multi-viewer mode).
-        var subjReg = this.subjects || subjects;
         for (var i = 0; i < this.active.data.length; i++) {
-            defers.push(subjReg[this.active.data[i].subject].loaded)
+            defers.push(subjects[this.active.data[i].subject].loaded)
         }
         $.when.apply(null, defers).done(function() {
             // $(this.object).find("#vrange").slider("option", {min: this.active.data[0].min, max:this.active.data[0].max});
@@ -640,21 +727,21 @@ var mriview = (function(module) {
 
             this.setupStim();
 
-            this.$id("datasets").find("li").each(function() {
+            $(this.object).find("#datasets li").each(function() {
                 if ($(this).text() == name)
                     $(this).addClass("ui-selected");
                 else
                     $(this).removeClass("ui-selected");
             })
 
-            this.$id("datasets").val(name);
+            $(this.object).find("#datasets").val(name);
             if (typeof(this.active.description) == "string") {
                 var html = name+"<div class='datadesc'>"+this.active.description+"</div>";
-                this.$id("dataname").html(html);
-                this.$id("dataopts").show();
+                $("#dataname").html(html);
+                $("#dataopts").show();
             } else {
-                this.$id("dataname").text(name);
-                this.$id("dataopts").show();
+                $("#dataname").text(name);
+                $("#dataopts").show();
             }
             this.fitDataname();
             this.schedule();
@@ -670,7 +757,7 @@ var mriview = (function(module) {
     module.Viewer.prototype.nextData = function(dir) {
         var i = 0, found = false;
         var datasets = [];
-        this.$id("datasets").find("li").each(function() {
+        $(this.object).find("#datasets li").each(function() {
             if (!found) {
                 if (this.className.indexOf("ui-selected") > 0)
                     found = true;
@@ -688,19 +775,22 @@ var mriview = (function(module) {
     };
     module.Viewer.prototype.rmData = function(name) {
         delete this.datasets[name];
-        this.$id("datasets").find("li").each(function() {
+        $(this.object).find("#datasets li").each(function() {
             if ($(this).text() == name)
                 $(this).remove();
         })
     };
     module.Viewer.prototype.addSurf = function(surftype, opts) {
         //Sets the slicing surface used to visualize the data
-        // Pass viewer reference so the Surface can scope DOM lookups to this viewer.
-        var passedOpts = Object.assign({}, opts || {}, {viewer: this});
-        var surf = new surftype(this.active, passedOpts);
-        surf.viewer = this;
+        var surf = new surftype(this.active, opts);
         surf.addEventListener("mix", this._mix);
         surf.addEventListener("allowTilt", this._allowTilt);
+        surf.addEventListener("lighting", this._lighting);
+        // The SVG overlay (ROIs/sulci/labels) re-bakes its texture asynchronously, then dispatches
+        // "update" on the surface once the new texture is committed. Redraw when that lands --
+        // otherwise a toggle (or a freshly-loaded label texture) is not visible until the next
+        // interaction, because the menu's immediate schedule() races and beats the async bake.
+        surf.addEventListener("update", this.schedule.bind(this));
 
         this.surfs.push(surf);
         this.root.add(surf.object);
@@ -713,45 +803,60 @@ var mriview = (function(module) {
             this.ui.addFolder("surface", true, surf.ui);
         }
 
-        this.canvas.on('mousemove',
+        $("#brain").on('mousemove',
             function (event) {
-                // only implemented for 1d volume datasets or vertex datasets
-                if (this.active.data.length != 1 || this.active.data[0].raw) {
-                    this.$id('mouseover_value').css('display', 'none')
+                // Cache last mouse position so setData() can recompute the
+                // hover indicator for the newly-active dataset at the same
+                // screen coordinate.
+                this._lastHoverEvent = event;
+                // Length check first so the short-circuit guards us against
+                // an empty data array before we read data[0]. Then skip RGB
+                // (no underlying scalars), then ensure all child buffers
+                // have populated (the setData refire can briefly precede
+                // buffer fill).
+                if ((this.active.data.length !== 1 && this.active.data.length !== 2) ||
+                    this.active.data[0].raw ||
+                    !module.dataBuffersReady(this.active.data)) {
+                    $('#mouseover_value').css('display', 'none')
                     return
                 }
                 // We need to use a different logic if we have a VolumeData or a VertexData object
-                let value = null;
+                let values = null;
                 if (this.active.vertex) {
-                    coords = this.getCoords(event)
+                    let coords = this.getCoords(event)
                     if (coords !== -1) {
-                        hemiIdx = (coords.hemi == 'left') ? 0 : 1
-                        // console.log('hemiIdx: ', hemiIdx)
-                        vertex = coords.vertex
-                        // console.log('vertex: ', vertex)
-                        // Now we need to map back with the index map
-                        // First figure out the subject, then get the index map
-                        subject = this.active.data[0].subject
-                        indexMap = (this.subjects || subjects)[subject].hemis[coords.hemi].indexMap
-                        // console.log("vertex before: " + vertex);
-                        vertex = indexMap[vertex]
-                        // console.log("vertex after: " + vertex);
-                        // Now access the data
-                        value = this.active.data[0].verts[0][hemiIdx].array[vertex]
+                        values = module.vertexValues(this.active, coords)
                     }
                 } else {
-                    // Get index of the mosaic to get the value
-                    mouse_index = this.getMouseIndex(event)
+                    // Volume branch. For 2D views we reuse data[0]'s mouse_index
+                    // across all dims; that is safe iff every dim shares the
+                    // same shape/mosaic/numslices. Python-side Volume2D enforces
+                    // matching xfmname → matching geometry. Client-side
+                    // dataset.makeFrom (mriview.js:283) can pair arbitrary 1D
+                    // volumes; if their geometries diverge, hide the readout
+                    // rather than display a wrong-but-plausible value.
+                    if (!module.volumeGeomsMatch(this.active)) {
+                        $('#mouseover_value').css('display', 'none')
+                        return
+                    }
+                    let mouse_index = this.getMouseIndex(event)
                     if (mouse_index !== -1) {
-                        value = this.active.data[0].textures[0].image.data[mouse_index]
+                        values = this.active.data.map(function (d) {
+                            return d.textures[0].image.data[mouse_index]
+                        })
                     }
                 }
-                // console.log("Value on mouseover: " + value);
-                if (value !== null) {
-                    this.$id('mouseover_value').text(parseFloat(value).toPrecision(3))
-                    this.$id('mouseover_value').css('display', 'block')
+                if (values !== null) {
+                    let formatted = values.map(function (v) {
+                        return parseFloat(v).toPrecision(3)
+                    }).join(', ')
+                    if (values.length > 1) {
+                        formatted = '(' + formatted + ')'
+                    }
+                    $('#mouseover_value').text(formatted)
+                    $('#mouseover_value').css('display', 'block')
                 } else {
-                    this.$id('mouseover_value').css('display', 'none')
+                    $('#mouseover_value').css('display', 'none')
                 }
             }.bind(this)
         )
@@ -868,6 +973,7 @@ var mriview = (function(module) {
                 this.removeEventListener("resize", this.surfs[i]._resize);
                 this.surfs[i].removeEventListener("mix", this._mix);
                 this.surfs[i].removeEventListener("allowTilt", this._allowTilt);
+                this.surfs[i].removeEventListener("lighting", this._lighting);
 
                 this.root.remove(this.surfs[i].object);
             } else
@@ -886,61 +992,308 @@ var mriview = (function(module) {
                 this.surfs[i].setMix(mix);
     }
 
+    // The world-space extent of the flattened surface, from the first surface
+    // that has a flatmap, or null if none does.
+    module.Viewer.prototype.flatBBox = function() {
+        for (var i = 0; i < this.surfs.length; i++) {
+            if (this.surfs[i].flatBBox === undefined)
+                continue;
+            var box = this.surfs[i].flatBBox();
+            if (box !== null)
+                return box;
+        }
+        return null;
+    };
+
+    // flatBBox as it will be in the flat view's pose, whatever the pose now
+    // (see Surface.flatViewBBox).
+    module.Viewer.prototype.flatViewBBox = function() {
+        for (var i = 0; i < this.surfs.length; i++) {
+            if (this.surfs[i].flatViewBBox === undefined)
+                continue;
+            var box = this.surfs[i].flatViewBBox();
+            if (box !== null)
+                return box;
+        }
+        return null;
+    };
+
+    // The framing cortex.quickflat.make_png would use for a frame of the given
+    // shape, as {target, radius, aspect}, or null if there is no flatmap.
+    // Works the framing out without moving anything, which is what the
+    // animation panel needs to re-frame a keyframe it is not looking at.
+    //
+    // quickflat has no camera at all -- it maps the flat surface's bounding box
+    // onto the bounds of the image -- and the viewer can reproduce that because
+    // a plane square-on to a perspective camera projects as a uniform scaling.
+    // So the camera only has to look at the middle of that bounding box from
+    // the distance at which the field of view spans it.
+    //
+    // `aspect` is the width/height of the frame being framed for, defaulting to
+    // the one on screen. The flatmap fills the frame exactly -- and the render
+    // is then make_png's png -- when that is the flatmap's own aspect ratio,
+    // which is what viewopts.quickflat_size has. At any other shape of frame
+    // the flatmap is fitted inside it rather than cropped to it.
+    //
+    // `box` is the extent to frame, defaulting to the flatmap as it is now.
+    module.Viewer.prototype.flatFraming = function(aspect, box) {
+        if (box === undefined)
+            box = this.flatBBox();
+        if (box === null)
+            return null;
+
+        if (!(typeof aspect === "number" && isFinite(aspect) && aspect > 0))
+            aspect = this.camera.aspect;
+
+        var halfheight = (box.max[1] - box.min[1]) / 2;
+        var halfwidth = (box.max[0] - box.min[0]) / 2;
+
+        return {
+            target: [(box.min[0] + box.max[0]) / 2,
+                     (box.min[1] + box.max[1]) / 2,
+                     0],
+            radius: Math.max(halfheight, halfwidth / aspect) /
+                    Math.tan(this.camera.fov * Math.PI / 360),
+            aspect: aspect,
+        };
+    };
+
+    // Point the camera at that framing.
+    //
+    // Assumes the square-on camera of the flat view -- azimuth 180, altitude 0,
+    // which is where the controls clamp to once flattened. Returns the framing
+    // it applied, or null if there is no flatmap to frame.
+    module.Viewer.prototype.fitFlatView = function(aspect) {
+        var framing = this.flatFraming(aspect);
+        if (framing === null)
+            return null;
+
+        this.controls.setFlatTarget(framing.target);
+        this.controls.setRadius(framing.radius);
+        this._flatFitAspect = framing.aspect;   // so isFlatFitted knows this framing
+        // Move the camera now rather than on the next animation frame: this is
+        // called from getImage, which renders straight away.
+        this.controls.update(this.camera);
+        this.controls.dispatchEvent({type:"change"});   // schedules a redraw
+
+        // What setTarget and setRadius actually took, which is not what was
+        // asked for if a subject's flatmap is small enough to hit the zoom
+        // clamp (radius is held at 10 or more, and at 101 or more while flat).
+        return {target: this.controls.setFlatTarget(),
+                radius: this.controls.setRadius()};
+    };
+
+    // Whether the camera is currently framing the flatmap, i.e. sitting where
+    // fitFlatView put it -- for the frame on screen, or for the frame it was
+    // last framed for, which is not the same thing once something has rendered
+    // an image of another shape.
+    module.Viewer.prototype.isFlatFitted = function() {
+        if (this.setMix() < 0.999)
+            return false;
+
+        var framing = this.flatFraming();
+        if (framing === null)
+            return false;
+
+        var close = function(a, b) {
+            return Math.abs(a - b) <= 1e-3 * Math.max(1, Math.abs(b));
+        };
+        var target = this.controls.setTarget();
+        if (!close(target[0], framing.target[0]) ||
+                !close(target[1], framing.target[1]))
+            return false;
+
+        var radii = [framing.radius];
+        if (this._flatFitAspect !== undefined)
+            radii.push(this.flatFraming(this._flatFitAspect).radius);
+
+        for (var i = 0; i < radii.length; i++)
+            if (close(this.controls.setRadius(), radii[i]))
+                return true;
+        return false;
+    };
+
+    // Re-frame the flatmap for a frame of a different shape, but only if it is
+    // framed right now -- a camera someone has moved is left where they put it.
+    //
+    // What keeps the framing right when the image being rendered is not the
+    // shape of the window it was set up in: JSMixer.getImage calls this with
+    // the aspect ratio of the image it is about to write. Returns the framing
+    // in effect afterwards, or null if there was nothing to re-frame.
+    module.Viewer.prototype.refitFlatView = function(aspect) {
+        if (!this.isFlatFitted())
+            return null;
+        return this.fitFlatView(aspect);
+    };
+
     module.Viewer.prototype.pick = function(evt) {
+        // Cache last pick position so setData() can refresh the picked
+        // indicator for the newly-active dataset at the same screen point.
+        this._lastPickEvt = {x: evt.x, y: evt.y};
         let coords
         for (var i = 0; i < this.surfs.length; i++) {
             if (this.surfs[i].pick)
                 coords = this.surfs[i].pick(this.renderer, this.camera, evt.x, evt.y);
         }
+        // On-demand timeseries fetch. 
+        if (coords && coords !== -1) {
+            this._lastPickCoords = coords;
+            if (this.tsplot && this.tsplot_visible)
+                this.fetchTimeseries(coords);
+        }
         // set the picked value display
-        // only implemented for 1d volume datasets or vertex datasets
-        if (this.active.data.length != 1 || this.active.data[0].raw) {
-            this.$id('picked_value').css('display', 'none')
+        // Length check first so we don't index data[0] on an empty array.
+        // Skip RGB, then ensure all child buffers have populated.
+        if ((this.active.data.length !== 1 && this.active.data.length !== 2) ||
+            this.active.data[0].raw ||
+            !module.dataBuffersReady(this.active.data)) {
+            $('#picked_value').css('display', 'none')
             return
         }
 
         // We need to use a different logic if we have a VolumeData or a VertexData object
-        let value = null;
+        let values = null;
         if (this.active.vertex) {
             if (coords !== -1) {
-                hemiIdx = (coords.hemi == 'left') ? 0 : 1
-                vertex = coords.vertex
-                // Now we need to map back with the index map
-                // First figure out the subject, then get the index map
-                subject = this.active.data[0].subject
-                indexMap = (this.subjects || subjects)[subject].hemis[coords.hemi].indexMap
-                vertex = indexMap[vertex]
-                // Now access the data
-                value = this.active.data[0].verts[0][hemiIdx].array[vertex]
+                values = module.vertexValues(this.active, coords)
             }
         } else {
             if (coords !== -1) {
-                // Get index of the mosaic to get the value
+                // Volume branch. See the matching note in the mousemove handler
+                // for why we hide on geometry mismatch.
+                if (!module.volumeGeomsMatch(this.active)) {
+                    $('#picked_value').css('display', 'none')
+                    return
+                }
                 let mouse_index = this.xyxToI(coords.voxel.x, coords.voxel.y, coords.voxel.z)
                 if (mouse_index !== -1) {
-                    value = this.active.data[0].textures[0].image.data[mouse_index]
+                    values = this.active.data.map(function (d) {
+                        return d.textures[0].image.data[mouse_index]
+                    })
                 }
             }
         }
-        console.log("Value on click: " + value);
-        if (value !== null) {
-            this.$id('picked_value').text(parseFloat(value).toPrecision(3))
-            this.$id('picked_value').css('display', 'block')
+        if (values !== null) {
+            let formatted = values.map(function (v) {
+                return parseFloat(v).toPrecision(3)
+            }).join(', ')
+            if (values.length > 1) {
+                formatted = '(' + formatted + ')'
+            }
+            $('#picked_value').text(formatted)
+            $('#picked_value').css('display', 'block')
         } else {
-            this.$id('picked_value').css('display', 'none')
+            $('#picked_value').css('display', 'none')
         }
+    }
+
+    module.Viewer.prototype.toggleTimeseries = function() {
+        if (this.tsplot_visible) {
+            this.figure.hide("bottom");
+            this.tsplot_visible = false;
+        } else {
+            if (!this.tsplot) {
+                // pixel size: setSize's "%" form is relative to figure width,
+                // which oversizes a bottom (height) panel
+                this.figure.setSize("bottom", 280);
+                this.tsplot = this.figure.add(jsplot.TimeseriesAxes, "bottom", true, this);
+            } else {
+                this.figure.show("bottom");
+            }
+            this.tsplot_visible = true;
+            // a voxel picked before the panel was opened: plot it right away
+            if (this._lastPickCoords)
+                this.fetchTimeseries(this._lastPickCoords);
+        }
+        setTimeout(this.resize.bind(this), 500);
+    }
+
+    module.Viewer.prototype.fetchTimeseries = function(coords) {
+        this._tsCoords = coords;
+        var tsplot = this.tsplot;
+        var voxel = null, label = "";
+        if (coords.voxel) {
+            voxel = Math.round(coords.voxel.x) + "," +
+                    Math.round(coords.voxel.y) + "," +
+                    Math.round(coords.voxel.z);
+            label = "voxel (" + voxel.split(",").join(", ") + ")";
+        }
+        // fetch every dataset with at least one checked channel
+        var names = [];
+        for (var i = 0; i < tsplot.order.length; i++) {
+            var t = tsplot.traces[tsplot.order[i]];
+            if (t.type === "data" && tsplot._anyOn(t))
+                names.push(tsplot.order[i]);
+        }
+        if (names.length === 0)
+            return;
+        names.forEach(function(name) {
+            // Send the raw CTM-order pick index; the server maps it back to
+            // the original vertex numbering via the ctmpack index array.
+            var params = {name: name, hemi: coords.hemi || "",
+                          vertex: coords.vertex};
+            if (voxel !== null)
+                params.voxel = voxel;
+            $.getJSON("/timeseries", params)
+                .done(function(resp) {
+                    var lbl = label;
+                    if (resp.vertex !== undefined && resp.vertex !== null)
+                        lbl = "vertex " + resp.vertex +
+                              (params.hemi ? " (" + params.hemi + ")" : "");
+                    tsplot.update(name, resp, lbl);
+                })
+                .fail(function(xhr) {
+                    var msg = "timeseries unavailable";
+                    try { msg = JSON.parse(xhr.responseText).error || msg; }
+                    catch (e) {}
+                    tsplot.setMessage(name + ": " + msg);
+                });
+        });
+    }
+
+    // Jump the brain to one timepoint
+    module.Viewer.prototype.seekFrame = function(dataIdx) {
+        for (var i = 0; i < this.active.data.length; i++)
+            if (this.active.data[i].setPriority)
+                this.active.data[i].setPriority(dataIdx);
+        var alpha = this.active.alphaData;
+        if (alpha && alpha.setPriority)
+            alpha.setPriority(dataIdx);
+        if (this.tsplot && this.tsplot_visible)
+            this.tsplot.setFrame(dataIdx);
+        if (!this.active.data[0].movie)
+            return;
+        var t = dataIdx / this.active.rate - this.active.delay;
+        if (this.state == "play")
+            this.playpause();
+        this.frame = t;
+        this.active.setFrame(t);
+        if (this.movie)
+            this.movie.setFrame(t);
+        // The movie folder keeps its frame slider in sync by wrapping
+        // setFrame (menu.js), and this bypasses setFrame, so update the
+        // slider the same way the wrapper would.
+        if (movie_ui && movie_ui._controls && movie_ui._controls.frame) {
+            movie_ui.frame = t;
+            movie_ui._controls.frame.updateDisplay();
+        }
+        this.schedule();
     }
 
     var movie_ui;
     module.Viewer.prototype.setupStim = function() {
+        // controls for a movie view
+        if ("movie" in this.ui._folders)
+            this.ui.remove("movie");
+        var anyMovie = false;
+        for (var dname in this.dataviews)
+            if (this.dataviews[dname].frames > 1)
+                anyMovie = true;
         if (this.active.data[0].movie) {
-            if ("movie" in this.ui._folders) {
-                // nothing?
-            } else {
-                movie_ui = this.ui.addFolder("movie", true);
-                movie_ui.add({play_pause: {action: this.playpause.bind(this), key:' '}});
-                movie_ui.add({frame: {action:[this, "setFrame", 0, this.active.frames-1]}});
-            }
+            movie_ui = this.ui.addFolder("movie", true);
+            movie_ui.add({play_pause: {action: this.playpause.bind(this), key:' '}});
+            movie_ui.add({frame: {action:[this, "setFrame", 0, this.active.frames-1]}});
+            movie_ui.add({timeseries: {action: this.toggleTimeseries.bind(this)}});
 
             if (this.movie) {
                 this.movie.destroy();
@@ -957,7 +1310,10 @@ var mriview = (function(module) {
             if (this.state == "play") {
                 this.playpause();
             }
-            this.ui.remove("movie");
+            if (anyMovie) {
+                movie_ui = this.ui.addFolder("movie", true);
+                movie_ui.add({timeseries: {action: this.toggleTimeseries.bind(this)}});
+            }
         }
         this.schedule();
         if (this.movie) {
@@ -1040,6 +1396,11 @@ var mriview = (function(module) {
     module.Viewer.prototype.setFrame = function(frame) {
         if (frame === undefined)
             return this.frame;
+        // First playback / slider interaction resumes the deferred movie
+        // frame download (movies only load frame 0 up front — see
+        // VolumeData in dataset.js).
+        if (this.active.loadRest)
+            this.active.loadRest();
         if (frame >= this.active.frames) {
             frame %= this.active.frames;
             this._startplay += this.active.frames;
@@ -1054,6 +1415,12 @@ var mriview = (function(module) {
         this.active.setFrame(frame);
         if (this.movie) {
             this.movie.setFrame(frame);
+        }
+        if (this.tsplot && this.tsplot_visible) {
+            // convert playback-clock frame to a data-frame index, matching
+            // DataView.setFrame's (time + delay) * rate convention
+            this.tsplot.setFrame(
+                ((frame + this.active.delay) * this.active.rate).mod(this.active.frames));
         }
         // $(this.object).find("#movieprogress div").slider("value", frame);
         // $(this.object).find("#movieframe").attr("value", frame);
@@ -1078,7 +1445,11 @@ var mriview = (function(module) {
             azimuth: {action:[this.controls, 'setAzimuth', 0, 360]},
             altitude: {action:[this.controls, 'setAltitude', 0, 180]},
             radius: {action:[this.controls, 'setRadius', 10, 1000]},
-            target: {action:[this.controls, 'setTarget'], hidden:true},
+            // The folded and the flat target, stored apart so that neither
+            // absorbs values meant for the other (see setFoldedTarget in
+            // movement.js).
+            target: {action:[this.controls, 'setFoldedTarget'], hidden:true},
+            flat_target: {action:[this.controls, 'setFlatTarget'], hidden:true},
         });
 
         var fold_brain = function() {
@@ -1132,6 +1503,14 @@ var mriview = (function(module) {
             "Height": {action:[this, 'imageHeight', 500, 4000]}
         });
 
+        // Saved views and the keyframe animation panel (resources/js/viewtools.js).
+        // These go in sub-folders/buttons rather than into cam_ui.add directly, so
+        // they do not show up in JSMixer.view_props as capturable properties.
+        // A template that shadows template.html from before viewtools.js existed
+        // does not load it; the viewer has to open without it.
+        if (jsplot.viewtools !== undefined)
+            jsplot.viewtools.installCameraUI(this, cam_ui);
+
         // keyboard shortcut menu
         var _show_help = false;
         var helpmenu = function() {
@@ -1162,16 +1541,16 @@ var mriview = (function(module) {
                             new_html += '<tr><td style="text-align: center;">'
                             if ('modKeys' in list[i][name]){
                                 let modKeys = list[i][name]['modKeys'];
-                                modKeys = modKeys.map((modKey) => modKey.substring(0, modKey.length - 3));
+                                modKeys = modKeys.map((modKey) => modKey.charAt(0).toUpperCase() + modKey.substring(1, modKey.length - 3));
                                 modKeys = modKeys.join(' + ');
                                 new_html += modKeys + ' + ';
                             }
-                            new_html += list[i][name]['key'].toUpperCase() + '</td><td>' + diplay_name + '</td></tr>'
+                            new_html += list[i][name]['key'] + '</td><td>' + diplay_name + '</td></tr>'
                         }
                         if ('wheel' in list[i][name]){
                             new_html += '<tr><td style="text-align: center;">'
                             var modKeys = list[i][name]['modKeys']
-                            modKeys = modKeys.map((modKey) => modKey.substring(0, modKey.length - 3))
+                            modKeys = modKeys.map((modKey) => modKey.charAt(0).toUpperCase() + modKey.substring(1, modKey.length - 3))
                             modKeys = modKeys.join(' + ')
                             new_html += modKeys + ' + wheel  </td><td>' + diplay_name + '</td></tr>'
                         }

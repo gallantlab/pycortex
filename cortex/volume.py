@@ -1,13 +1,17 @@
 """Contains functions for working with volume data
 """
 import os
+from typing import Literal, Optional, TypeVar, Union
 import numpy as np
+import numpy.typing as npt
 
 from . import dataset
 from .database import db
 from .xfm import Transform
 
-def unmask(mask, data):
+DType = TypeVar('DType', bound=np.generic)
+# TODO: MaskedArray typing might require newer numpy versions. If so, drop the generic typing.
+def unmask(mask: np.ndarray[tuple[int, int, int], np.dtype[np.bool_]], data: npt.NDArray[DType]) -> Union[np.ma.MaskedArray[tuple[int, ...], np.dtype[DType]], npt.NDArray[DType], npt.NDArray[np.uint8]]:
     """unmask(mask, data)
 
     Unmask the data, assuming it's been masked. Creates a volume
@@ -54,15 +58,15 @@ def unmask(mask, data):
 
     return output.squeeze()
 
-def detrend_median(data, kernel=15):
+def detrend_median(data: npt.NDArray, kernel: int=15) -> npt.NDArray:
     from scipy.signal import medfilt
     lowfreq = medfilt(data, [1, kernel, kernel])
     return data - lowfreq
 
-def detrend_gradient(data, diff=3):
+def detrend_gradient(data: npt.ArrayLike, diff: int=3) -> npt.NDArray:
     return (np.array(np.gradient(data, 1, diff, diff))**2).sum(0)
 
-def detrend_poly(data, polyorder = 10, mask=None):
+def detrend_poly(data: npt.NDArray, polyorder: int = 10, mask: Optional[npt.NDArray] = None) -> npt.NDArray:
     from scipy.special import legendre
     polys = [legendre(i) for i in range(polyorder)]
     s = data.shape
@@ -84,7 +88,7 @@ def detrend_poly(data, polyorder = 10, mask=None):
     else:
         return detrended.reshape(*s)
 
-def mosaic(data, dim=0, show=True, **kwargs):
+def mosaic(data: npt.NDArray[DType], dim: int=0, show: bool=True, **kwargs) -> tuple[Union[npt.NDArray[DType], npt.NDArray[np.uint8]], tuple[int, int]]:
     """
     Turns volume data into a mosaic, useful for quickly viewing volumetric data
     with radiological convention (left side of figure is right side of subject).
@@ -97,6 +101,17 @@ def mosaic(data, dim=0, show=True, **kwargs):
         Dimension across which to mosaic. Default 0.
     show : bool
         Display mosaic with matplotlib? Default True.
+    **kwargs
+        Additional keyword arguments are passed to `matplotlib.pyplot.imshow`
+        (e.g. `cmap`, `vmin`, `vmax`, `interpolation`, `alpha`) when `show`
+        is True.
+
+    Returns
+    -------
+    mosaic : ndarray
+        2D mosaic image formed by tiling slices of `data` along `dim`.
+    grid_shape : tuple of int
+        (nwide, ntall) grid dimensions used to tile the mosaic.
     """
     if data.ndim not in (3, 4):
         raise ValueError("Invalid data shape")
@@ -114,7 +129,7 @@ def mosaic(data, dim=0, show=True, **kwargs):
     else:
         output = (np.nan*np.ones(shape)).astype(data.dtype)
 
-    sl = [slice(None), slice(None), slice(None)]
+    sl: list[Union[int, slice]] = [slice(None), slice(None), slice(None)]
     for h in range(ntall):
         for w in range(nwide):
             sl[dim] = h*nwide+w
@@ -136,6 +151,27 @@ def mosaic(data, dim=0, show=True, **kwargs):
     return output, (nwide, ntall)
 
 def show_slice(dataview, **kwargs):
+    """Interactively display a single anatomical slice with a functional
+    volume overlaid, letting the viewed slice and axis be changed with the
+    mouse.
+
+    Scroll to move through slices along the current axis; click to switch
+    to the next axis (cycling through the three spatial dimensions).
+
+    Parameters
+    ----------
+    dataview : Volume
+        Volumetric data to overlay on the subject's anatomical image.
+    **kwargs
+        Additional keyword arguments are passed to `matplotlib.pyplot.imshow`
+        for the functional overlay (e.g. `cmap`, `vmin`, `vmax`), overriding
+        the defaults taken from `dataview`.
+
+    Returns
+    -------
+    fig : matplotlib.figure.Figure
+        The interactive figure.
+    """
     import nibabel
     from matplotlib import cm
     import matplotlib.pyplot as plt
@@ -184,7 +220,22 @@ def show_slice(dataview, **kwargs):
     return fig
 
 def show_mip(data, **kwargs):
-    '''Display a maximum intensity projection for the data, using three subplots'''
+    '''Display a maximum intensity projection for the data, using three subplots
+
+    Parameters
+    ----------
+    data : ndarray
+        3D volumetric data to project.
+    **kwargs
+        Additional keyword arguments are passed to `matplotlib.pyplot.imshow`
+        for each subplot (e.g. `cmap`, `vmin`, `vmax`).
+
+    Returns
+    -------
+    fig : matplotlib.figure.Figure
+        Figure containing the three maximum-intensity-projection subplots
+        (one per axis).
+    '''
     import matplotlib.pyplot as plt
     fig = plt.figure()
     fig.add_subplot(221).imshow(data.max(0), **kwargs)
@@ -193,7 +244,15 @@ def show_mip(data, **kwargs):
     return fig
 
 def show_glass(dataview, pad=10):
-    '''Create a classic "glass brain" view of the data, with the outline'''
+    '''Create a classic "glass brain" view of the data, with the outline
+
+    Parameters
+    ----------
+    dataview : Dataview
+        Volumetric data to display.
+    pad : int, optional
+        Padding (in voxels) around the brain outline. Default 10.
+    '''
     import nibabel
     nib = db.get_anat(subject, 'fiducial')
     mask = nib.get_fdata()
@@ -223,7 +282,7 @@ def epi2anatspace(volumedata, order=1):
     anatspace : ndarray
         The ND array of the anatomy space data
     """
-    from scipy.ndimage.interpolation import affine_transform
+    from scipy.ndimage import affine_transform
     ds = dataset.normalize(volumedata)
     volumedata = ds#.data
 
@@ -239,7 +298,7 @@ def epi2anatspace(volumedata, order=1):
                             offset=transpart, output_shape=anat.shape[::-1],
                             cval=np.nan, order=order).T
 
-def anat2epispace(anatdata, subject, xfmname, order=1):
+def anat2epispace(anatdata: npt.NDArray, subject: str, xfmname: str, order: Literal[0, 1, 2, 3, 4, 5]=1) -> npt.NDArray:
     """Resamples data from anatomical space into epi space
     
     Parameters
@@ -258,7 +317,7 @@ def anat2epispace(anatdata, subject, xfmname, order=1):
     epidata : ndarray
         data in EPI space
     """
-    from scipy.ndimage.interpolation import affine_transform
+    from scipy.ndimage import affine_transform
     anatref = db.get_anat(subject)
     target = db.get_xfm(subject, xfmname, "coord")
 
@@ -274,6 +333,18 @@ def anat2epispace(anatdata, subject, xfmname, order=1):
 def epi2anatspace_fsl(volumedata):
     """Resamples epi-space [data] into the anatomical space for the given [subject]
     using the given transformation [xfm].
+
+    Currently broken -- always raises NotImplementedError. Do not use.
+
+    Parameters
+    ----------
+    volumedata : VolumeData
+        Data in EPI (functional) space to resample into anatomical space.
+
+    Returns
+    -------
+    anatspace : ndarray
+        `volumedata` resampled into anatomical space.
     """
     #This function is currently broken! do not use it!
     raise NotImplementedError
@@ -324,7 +395,22 @@ def epi2anatspace_fsl(volumedata):
 
 def anat2epispace_fsl(data,subject,xfmname):
     """Resamples anat-space data into the epi space for the given [subject]
-    and transformation [xfm] 
+    and transformation [xfm]
+
+    Parameters
+    ----------
+    data : ndarray
+        Data in anatomical space to resample into EPI (functional) space.
+    subject : str
+        Name of subject.
+    xfmname : str
+        Name of transform.
+
+    Returns
+    -------
+    outdata : ndarray
+        `data` resampled into EPI space, at the resolution/orientation of
+        the transform's reference functional image.
     """
     import tempfile
     import subprocess
@@ -374,7 +460,8 @@ def fslview(*ims):
     for im in ims:
         if not (isinstance(im, str) and os.path.exists(im)):
             import nibabel
-            tf = tempfile.NamedTemporaryFile(suffix=".nii.gz")
+            tf = tempfile.NamedTemporaryFile(suffix = ".nii.gz", delete = False)
+            tf.close()
             tempfiles.append(tf)
             nib = nibabel.Nifti1Image(im.T, np.eye(4))
             nib.to_filename(tf.name)
@@ -383,3 +470,6 @@ def fslview(*ims):
             fnames.append(im)
 
     subprocess.call(["fslview"] + fnames)
+
+    for tf in tempfiles:
+        os.unlink(tf.name)

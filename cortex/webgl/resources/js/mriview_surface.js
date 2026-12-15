@@ -1,6 +1,15 @@
 var mriview = (function(module) {
     var flatscale = 0.3;
 
+    //Base lighting terms used when illumination is fully directional. Uniform
+    //illumination fades diffuse and specular out and emissive in.
+    var base_diffuse = .8, base_emissive = .2, base_specular = .005;
+
+    //Fades a user setting the rest of the way towards 1 as `amount` goes to 1
+    function fadeToFull(base, amount) {
+        return base + (1 - base) * amount;
+    }
+
     function makeAxes(length, color) {
         function v(x,y,z){ 
             return new THREE.Vector3(x,y,z); 
@@ -30,9 +39,21 @@ var mriview = (function(module) {
         this.volume = 0;
         this._layers = 1;
         this._dither = false;
+        this._nanmean = true;  // average only non-NaN layers (matches quickflat nanmean=True)
         this._pivot = 0;
         this._shift = 0;
-        this._specular = parseFloat(viewopts.specularity);
+        //The lighting controls hold the values that are actually in effect, and
+        //unfolding drives them (like pivot does), so keep the configured values
+        //around as the settings to drive them back towards.
+        this._lighting_defaults = {
+            specularity: parseFloat(viewopts.specularity),
+            uniform_illumination: jsplot.parseFraction(viewopts.uniform_illumination),
+            topleft_lighting: jsplot.parseFraction(viewopts.topleft_lighting),
+        };
+        this._specular = this._lighting_defaults.specularity;
+        this._uniform_illumination = this._lighting_defaults.uniform_illumination;
+        this._topleft_lighting = this._lighting_defaults.topleft_lighting;
+        this._flat = 0;
         this._leftvis = true;
         this._rightvis = true;
         this.shaders = {};
@@ -43,6 +64,13 @@ var mriview = (function(module) {
 
         this.object = new THREE.Group();
         this.object.name = 'Surface';
+
+        //Exaggeration of the bumpy flatmap's relief. A missing or unparseable
+        //setting falls back to 1, the true scale; zero is a legitimate value
+        //and has to survive, so this cannot just be `|| 1`.
+        var bumpscale = parseFloat(viewopts.bumpy_flatmap_scale);
+        if (isNaN(bumpscale))
+            bumpscale = 1.0;
 
         this.uniforms = THREE.UniformsUtils.merge( [
             THREE.UniformsLib[ "lights" ],
@@ -56,6 +84,7 @@ var mriview = (function(module) {
                 thickmix:   { type:'f',  value:0.5},
                 surfmix:    { type:'f',  value:0},
                 bumpyflat:  { type:'i',  value:viewopts.bumpy_flatmap == 'true'},
+                bumpyflat_scale: { type:'f', value:bumpscale},
                 allowtilt:  { type:'i',  value:viewopts.allow_tilt == 'true'},
                 // equivolume:  { type:'i',  value:viewopts.equivolume == 'true'},
 
@@ -76,12 +105,8 @@ var mriview = (function(module) {
             }
         ]);
 
-        // Update uniform values based on the uniform illumination option
-        if (viewopts.uniform_illumination == 'true') {
-            this.uniforms.diffuse.value.set(0, 0, 0); // Set diffuse to 0
-            this.uniforms.specular.value.set(0, 0, 0); // Set specular to 0
-            this.uniforms.emissive.value.set(1, 1, 1); // Set emissive to 1
-        }
+        //Fold the illumination options into the lighting uniforms
+        this._autoLighting();
 
         this.ui = (new jsplot.Menu()).add({
             unfold: {action:[this, "setMix", 0., 1.]},
@@ -91,7 +116,13 @@ var mriview = (function(module) {
             "pial surface": {action: this.to_pial_surface.bind(this), key: 'p', help: "Pial surface"},
             "fiducial surface": {action: this.to_fiducial_surface.bind(this), key: 'u', help: "Fiducial surface"},
             "WM surface": {action: this.to_white_matter_surface.bind(this), key: 'y', help: "White matter surface"},
-            bumpy_flatmap: {action:[this.uniforms.bumpyflat, "value"]},
+            bumpy_flatmap: {action:[this, "setBumpyFlat"]},
+            //The slider starts wherever the config file put it. Its range goes
+            //to 5x true scale, or to twice the configured value if that is
+            //already higher, so a deliberately large setting is not clamped
+            //away the first time the menu is drawn.
+            bumpy_flatmap_scale: {action:[this.uniforms.bumpyflat_scale, "value",
+                                          0, Math.max(5, 2 * bumpscale)]},
             allow_tilt: {action:[this, "setAllowTilt"]},
             equivolume: {action:[this, "setEquivolume"]},
             changeDepth: {action: this.changeDepth.bind(this), wheel: true, modKeys: ['altKey'], hidden: true, help:'Change depth'},
@@ -103,14 +134,18 @@ var mriview = (function(module) {
             leftToggle: {action: this.toggleLeftVis.bind(this), key: 'L', modKeys: ['shiftKey'], hidden: true, help:'Toggle left hemisphere'},
             right: {action:[this, "setRightVis"]},
             rightToggle: {action: this.toggleRightVis.bind(this), key: 'R', modKeys: ['shiftKey'], hidden: true, help:'Toggle right hemisphere'},
-	        specularity: {action:[this, "setSpecular", 0, 1]},
             layers: {action:[this, "setLayers", {1:1, 4:4, 8:8, 16:16, 32:32}]},
             toggleMultipleLayers: {action: this.toggleMultipleLayers.bind(this), key: 'm', hidden: true, help: "Toggle multiple layers"},
             dither: {action:[this, "setDither"]},
+            nanmean: {action:[this, "setNanmean"]},
             sampler: {action:[this, "setSampler", ["nearest", "trilinear"]]},
-            uniform_illumination: {action:[this, "setUniformIllumination"]},
         });
-        
+
+        this.ui.addFolder("lighting", true).add({
+            topleft_lighting: {action:[this, "setTopLeftLighting", 0, 1]},
+            uniform_illumination: {action:[this, "setUniformIllumination", 0, 1]},
+            specularity: {action:[this, "setSpecular", 0, 1]},
+        });
 
         this.ui.addFolder("curvature", true).add({
             brightness: {action:[this.uniforms.brightness, "value", 0, 1]},
@@ -148,6 +183,7 @@ var mriview = (function(module) {
                 left :{positions:[], normals:[]}, 
                 right:{positions:[], normals:[]},
             };
+
             for (var name in names) {
                 var hemi = geometries[names[name]];
                 posdata[name].map = hemi.indexMap;
@@ -170,25 +206,18 @@ var mriview = (function(module) {
                     posdata[name].normals.push(hemi.attributes['mixNorms'+i])
                     delete hemi.attributes[json.names[i]];
                 }
+                //The white matter and pial vertex areas that equivolume depth
+                //sampling needs already arrived in auxdat.zw -- x is the medial
+                //wall mask and y the curvature -- computed and smoothed in
+                //python by cortex.surfinfo.equivolume_areas. They ride in the
+                //spare components of an attribute that is already here because
+                //WebGL only guarantees 16 vertex attribute slots and these
+                //shaders use every one of them.
+
                 //Setup flatmap mix
-		var wmareas = module.computeAreas(hemi.attributes.wm, hemi.attributes.index, hemi.offsets);
-                wmareas = module.iterativelySmoothVertexData(hemi.attributes.wm, hemi.attributes.index, hemi.offsets, wmareas, smoothfactor, smoothiter);
-                hemi.wmareas = wmareas;
-
-		var pialareas = module.computeAreas(hemi.attributes.position, hemi.attributes.index, hemi.offsets);
-                pialareas = module.iterativelySmoothVertexData(hemi.attributes.position, hemi.attributes.index, hemi.offsets, pialareas, smoothfactor, smoothiter);
-                hemi.pialareas = pialareas;
-
-		var pialarea_attr = new THREE.BufferAttribute(pialareas, 1);
-                pialarea_attr.needsUpdate = true;
-                var wmarea_attr = new THREE.BufferAttribute(wmareas, 1);
-                wmarea_attr.needsUpdate = true;
-		
-                hemi.addAttribute('pialarea', pialarea_attr);
-                hemi.addAttribute('wmarea', wmarea_attr);
-
                 if (this.flatlims !== undefined) {
                     var flats = this._makeFlat(hemi.attributes.uv.array, json.flatlims, names[name]);
+                    hemi.flatbbox = flats.bbox;
                     hemi.addAttribute('mixSurfs'+json.names.length, new THREE.BufferAttribute(flats.pos, 4));
                     hemi.addAttribute('mixNorms'+json.names.length, new THREE.BufferAttribute(flats.norms, 3));
                     hemi.attributes['mixSurfs'+json.names.length].needsUpdate = true;
@@ -196,55 +225,55 @@ var mriview = (function(module) {
                     posdata[name].positions.push(hemi.attributes['mixSurfs'+json.names.length]);
                     posdata[name].normals.push(hemi.attributes['mixNorms'+json.names.length]);
 
+                    //The bumpy flatmap: the height of the pial surface above
+                    //the flat white matter surface, computed in python (see
+                    //cortex.polyutils.FlatSlab). The relief is purely vertical
+                    //and the flatmap plane is (y, z) in viewer space, so the
+                    //height goes along x.
+                    var flatsurf = hemi.attributes['mixSurfs'+json.names.length];
+                    var nverts = flatsurf.array.length / 4;
+                    //Absent for a subject with no white matter surface, and
+                    //for a ctm cached before this moved into python; either way
+                    //the flatmap just stays flat.
+                    var offsets = (hemi.attributes.wm !== undefined)
+                        ? hemi.attributes.flatoffset : undefined;
+                    var mirror = (name == "left") ? -1 : 1;
 
-                    var smoothfactor = 0.1;
-                    var smoothiter = 50;
-
-                    // var flatareas = module.computeAreas(hemi.attributes.mixSurfs1, hemi.culled.index, hemi.culled.offsets);
-                    // var flatareascale = flatscale ** 2;
-                    // flatareas = flatareas.map(function (a) { return a / flatareascale;});
-                    // flatareas = module.iterativelySmoothVertexData(hemi.attributes.position, hemi.attributes.index, hemi.offsets, flatareas, smoothfactor, smoothiter);
-                    // hemi.flatareas = flatareas;
-
-                    var dists = module.computeDist(hemi.attributes.position, hemi.attributes.wm);
-                    dists = module.iterativelySmoothVertexData(hemi.attributes.position, hemi.attributes.index, hemi.offsets, dists, smoothfactor, smoothiter);
-
-                    var vertexvolumes = module.computeVertexPrismVolume(wmareas, pialareas, dists);
-                    hemi.vertexvolumes = vertexvolumes;
-                    var flatheights = module.computeFlatVolumeHeight(wmareas, vertexvolumes);
-                    flatheights.array = flatheights.array.map(function (h) {return h * flatscale;});
-                    // flatheights.array = flatheights.array.map(Math.sqrt);
-                    
-                    var flat_offset_verts;
-                    if ( name == "left" ) {
-                        flat_offset_verts = module.offsetVerts(hemi.attributes.mixSurfs1, flatheights, 0, -1);
-                    } else {
-                        flat_offset_verts = module.offsetVerts(hemi.attributes.mixSurfs1, flatheights, 0, 1);
+                    var displaced = new Float32Array(flatsurf.array);
+                    var height = new Float32Array(nverts);
+                    for (var v = 0; v < nverts; v++) {
+                        if (offsets !== undefined)
+                            height[v] = mirror * flatscale * offsets.array[v*4+2];
+                        displaced[v*4] += height[v];
                     }
-                    // // hemi.addAttribute('offsetflat', flat_offset_verts);
-                    // var flatoff_geom = new THREE.BufferGeometry();
-                    // flatoff_geom.addAttribute('position', flat_offset_verts);
-                    // flatoff_geom.addAttribute('index', hemi.attributes.index);
-                    // flatoff_geom.computeVertexNormals();
 
-                    // console.log(flatoff_geom);
-                    // this.flatoff = flatoff_geom;
+                    //The medial wall is in no triangle and would get a zero
+                    //normal, which the shader's normalize turns into a NaN.
+                    //Fall back to the sheet's own normal, read off a real
+                    //triangle so the sign follows the winding.
+                    var flatnorm = module.flatSheetNormal(
+                        flatsurf.array, 4, hemi.attributes.index, hemi.offsets);
+                    var bumpnorms = module.computeNormal(
+                        new THREE.BufferAttribute(displaced, 4),
+                        hemi.attributes.index, hemi.offsets, flatnorm);
+                    //flatbump.xyz is the shading normal and its w the height,
+                    //so the whole relief rides in one attribute -- these
+                    //shaders use all 16 slots WebGL guarantees.
+                    var flatbump = new Float32Array(nverts * 4);
+                    for (var v = 0; v < nverts; v++) {
+                        flatbump[v*4]   = bumpnorms.array[v*3];
+                        flatbump[v*4+1] = bumpnorms.array[v*3+1];
+                        flatbump[v*4+2] = bumpnorms.array[v*3+2];
+                        flatbump[v*4+3] = height[v];
+                    }
 
-                    // hemi.addAttribute('flatBumpNorms', flatoff_geom.attributes.normal);
-                    hemi.addAttribute('flatheight', flatheights);
-                    hemi.addAttribute('flatBumpNorms', module.computeNormal(flat_offset_verts, hemi.attributes.index, hemi.offsets) );
-                } else {
-                    // Fill these attributes so the shader doesn't choke, even though
-                    // there's no flatmap
-                    // just set flatheight to 1 everywhere.
-                    // var flatheight_arr = new Float32Array(hemi.attributes.position.position / hemi.attributes.position.itemSize);
-                    // flatheight_arr = flatheight_arr.map(function (x) {return 1.0;});
-                    // var flatheight = new THREE.BufferAttribute(flatheight_arr, 1);
-                    // hemi.addAttribute('flatheight', flatheight);
-
-                    // // and set the flatBumpNorms to the 
-                    // var flatBumpNorms = module.computeNormal()
+                    var flatbump_attr = new THREE.BufferAttribute(flatbump, 4);
+                    flatbump_attr.needsUpdate = true;
+                    hemi.addAttribute('flatbump', flatbump_attr);
                 }
+                //With no flatmap there is nothing to add: the shader only
+                //declares flatbump under #ifdef HASFLAT, so it never looks for
+                //an attribute that is not here.
 
                 //Generate an index list that has culled non-flatmap vertices
                 var culled = module._cull_flatmap_vertices(hemi.attributes.index.array, hemi.attributes.auxdat.array, hemi.offsets);
@@ -256,6 +285,8 @@ var mriview = (function(module) {
                 hemi.addAttribute("data1", new THREE.BufferAttribute(new Float32Array(), 1));
                 hemi.addAttribute("data2", new THREE.BufferAttribute(new Float32Array(), 1));
                 hemi.addAttribute("data3", new THREE.BufferAttribute(new Float32Array(), 1));
+                // Colormapped vertex data only: a soft 0-1 opacity (0 = NaN,
+                // else the alpha map), filled by DataView.setFrame (dataset.js).
                 hemi.addAttribute("nanmask", new THREE.BufferAttribute(new Float32Array(), 1));
 
                 hemi.dynamic = true;
@@ -380,6 +411,7 @@ var mriview = (function(module) {
                 extratex: this.uniforms.extratex.value !== null,
                 halo: false,
                 dither: this._dither,
+                nanmean: this._nanmean,
                 equivolume: this._equivolume,
                 sampler: this._sampler,
             });
@@ -435,24 +467,14 @@ var mriview = (function(module) {
     // };
 
     module.Surface.prototype.apply = function(dataview) {
-        // In multi-viewer mode the SVG overlay's "update" handler resolves
-        // `this.loaded` more than once per Surface, which leaves jQuery's
-        // resolve-Callbacks memory in a state where new `.done()` adds become
-        // no-ops while `state()` still reports "resolved". Run synchronously
-        // when already resolved so the per-frame `apply()` from drawView can
-        // actually swap the mesh material to our ShaderMaterial.
-        var run = function () {
+        this.loaded.done(function() {
             for (var i = 0; i < this.sheets.length; i++) {
                 this.sheets[i].left.material = this.shaders[dataview.uuid];
                 this.sheets[i].right.material = this.shaders[dataview.uuid];
             }
-            this.picker.apply(dataview);
-        }.bind(this);
-        if (this.loaded.state() === "resolved") {
-            run();
-        } else {
-            this.loaded.done(run);
-        }
+
+            this.picker.apply(dataview)
+        }.bind(this));
     };
 
     module.Surface.prototype.resetShaders = function() {
@@ -508,8 +530,10 @@ var mriview = (function(module) {
         }
         _last_clipped = clipped;
 
-        // this.uniforms.specularStrength.value = this._specular * (1-clipped);
-        this.uniforms.specularStrength.value = this._specular;
+        //Lighting follows the flatmap: see _autoLighting
+        this._flat = clipped;
+        this._autoLighting();
+
         this.setPivot( 180 * clipped);
 
         this.pivots.left.back.rotation.x = clipped * -Math.PI/2;
@@ -525,7 +549,7 @@ var mriview = (function(module) {
         var factor = 1 - Math.abs(smix - (this.names.length-1));
         let clipped = 0 <= factor ? (factor <= 1 ? factor : 1) : 0;
         this.dispatchEvent({type:'mix', flat:clipped, mix:mix, thickmix:this.uniforms.thickmix.value});
-        if (this.viewer) this.viewer.schedule()
+        viewer.schedule()
 
         var gui = this.ui._gui
         for (var i in gui.__controllers) {
@@ -565,7 +589,7 @@ var mriview = (function(module) {
         let newVal = this.uniforms.surfmix.value + inc;
         if (0.0 <= newVal && newVal <= 1.0) {
             this.setMix(newVal);
-            if (this.viewer) this.viewer.schedule();
+            viewer.schedule();
         }
     }
     module.Surface.prototype.setPivot = function(val) {
@@ -598,8 +622,55 @@ var mriview = (function(module) {
             return this._specular;
 
         this._specular = val;
-	this.uniforms.specularStrength.value = this._specular;// * (1-_last_clipped);
-    
+        this.uniforms.specularStrength.value = val;
+    };
+    module.Surface.prototype.setUniformIllumination = function(val) {
+        if (val === undefined)
+            return this._uniform_illumination;
+
+        this._uniform_illumination = val;
+        var diffuse = base_diffuse * (1 - val);
+        var emissive = base_emissive + (1 - base_emissive) * val;
+        var specular = base_specular * (1 - val);
+        this.uniforms.diffuse.value.set(diffuse, diffuse, diffuse);
+        this.uniforms.emissive.value.set(emissive, emissive, emissive);
+        this.uniforms.specular.value.set(specular, specular, specular);
+    };
+    module.Surface.prototype.setTopLeftLighting = function(val) {
+        if (val === undefined)
+            return this._topleft_lighting;
+
+        this._topleft_lighting = val;
+        //The lights themselves hang off the viewer's camera, not the surface
+        this.dispatchEvent({type:'lighting', topleft:val});
+    };
+    module.Surface.prototype.setBumpyFlat = function(val) {
+        if (val === undefined)
+            return this.uniforms.bumpyflat.value;
+
+        this.uniforms.bumpyflat.value = val;
+        //the bumpy flatmap decides which way the lighting is driven
+        this._autoLighting();
+    };
+    //Drives the lighting controls from the current flatness, the way unfolding
+    //drives the pivot. A fully flat, smooth flatmap is a flat sheet:
+    //directional lighting can only add a spurious gradient across it, so
+    //illumination goes fully uniform and the specular highlight fades out as
+    //the surface flattens. A bumpy flatmap does have relief to shade, so it
+    //goes to a fully top-left light instead, which is the direction that reads
+    //as shaded relief. Everything is written through the setters the menu
+    //wraps, so the sliders follow along and stay editable.
+    module.Surface.prototype._autoLighting = function() {
+        var d = this._lighting_defaults;
+        var flat = this.uniforms.bumpyflat.value ? 0 : this._flat;
+        var bumpyflat = this.uniforms.bumpyflat.value ? this._flat : 0;
+
+        var uniform = fadeToFull(d.uniform_illumination, flat);
+        this.setUniformIllumination(uniform);
+        //the specular highlight is part of the directional lighting, so it goes
+        //away as the illumination becomes uniform
+        this.setSpecular(d.specularity * (1 - uniform));
+        this.setTopLeftLighting(fadeToFull(d.topleft_lighting, bumpyflat));
     };
     module.Surface.prototype.setLeftVis = function(val) {
         if (val === undefined)
@@ -609,12 +680,11 @@ var mriview = (function(module) {
         this.pivots.left.front.visible = val;
     };
     module.Surface.prototype.toggleColorbar = function(val) {
-        var $cl = this.viewer ? this.viewer.$id('colorlegend') : $('#colorlegend');
         if (val === true || val === undefined) {
-            $cl.css('display', 'block')
+            $('#colorlegend').css('display', 'block')
             return true
         } else {
-            $cl.css('display', 'none')
+            $('#colorlegend').css('display', 'none')
             return false
         }
 
@@ -623,7 +693,7 @@ var mriview = (function(module) {
     };
     module.Surface.prototype.toggleLeftVis = function() {
         this.setLeftVis(!this._leftvis);
-        if (this.viewer) this.viewer.schedule();
+        viewer.schedule();
     };
     module.Surface.prototype.setRightVis = function(val) {
         if (val === undefined)
@@ -634,15 +704,22 @@ var mriview = (function(module) {
     };
     module.Surface.prototype.toggleRightVis = function() {
         this.setRightVis(!this._rightvis);
-        if (this.viewer) this.viewer.schedule();
+        viewer.schedule();
     };
     module.Surface.prototype.toggleOpacity = function() {
-        if (!this.viewer) return;
-        let newValue = 1 - Math.round(this.uniforms.dataAlpha.value)
-        var v = this.viewer;
-        var surface = Object.keys(v.ui._desc.surface).filter((key) => key[0] != '_')[0]
-        v.ui.set('surface.' + surface + '.opacity', newValue)
-        v.schedule();
+        // Toggle between hidden (0) and the last visible opacity, so a slider
+        // value like 0.7 survives an off/on round trip instead of rounding to 1.
+        var current = this.uniforms.dataAlpha.value;
+        var newValue;
+        if (current > 0) {
+            this._savedOpacity = current;
+            newValue = 0;
+        } else {
+            newValue = this._savedOpacity || 1;
+        }
+        var surface = Object.keys(viewer.ui._desc.surface).filter((key) => key[0] != '_')[0]
+        viewer.ui.set('surface.' + surface + '.opacity', newValue)
+        viewer.schedule();
     };
     module.Surface.prototype.setLayers = function(val) {
         if (val === undefined)
@@ -657,7 +734,7 @@ var mriview = (function(module) {
             this._layers = 1;
         }
         this.resetShaders();
-        if (this.viewer) this.viewer.schedule();
+        viewer.schedule();
         var gui = this.ui._gui
         for (var i in gui.__controllers) {
             gui.__controllers[i].updateDisplay();
@@ -667,6 +744,12 @@ var mriview = (function(module) {
         if (val === undefined)
             return this._dither;
         this._dither = val;
+        this.resetShaders();
+    }
+    module.Surface.prototype.setNanmean = function(val) {
+        if (val === undefined)
+            return this._nanmean;
+        this._nanmean = val;
         this.resetShaders();
     }
     module.Surface.prototype.setSampler = function(val) {
@@ -701,6 +784,11 @@ var mriview = (function(module) {
         var fmin = flatlims[0], fmax = flatlims[1];
         var flat = new Float32Array(uv.length / 2 * 4);
         var norms = new Float32Array(uv.length / 2 * 3);
+        // The extent of the flattened surface, tracked here because this is the
+        // only pass over it: the uv array is normalized in place below, and the
+        // geometry's own bounding box describes the fiducial surface, never the
+        // flat morph target. flatBBox turns this into world coordinates.
+        var min = [0, Infinity, Infinity], max = [0, -Infinity, -Infinity];
         for (var i = 0, il = uv.length / 2; i < il; i++) {
             if (right) {
                 flat[i*4+1] = flatscale*uv[i*2] + this.flatoff[1];
@@ -712,19 +800,93 @@ var mriview = (function(module) {
                 // flat[i*4+0] = flatscale*uv[i*2+1];
             }
             flat[i*4+2] = flatscale*uv[i*2+1];
+            for (var j = 1; j < 3; j++) {
+                if (flat[i*4+j] < min[j]) min[j] = flat[i*4+j];
+                if (flat[i*4+j] > max[j]) max[j] = flat[i*4+j];
+            }
             uv[i*2]   = (uv[i*2]   + fmin[0]) / fmax[0];
             uv[i*2+1] = (uv[i*2+1] + fmin[1]) / fmax[1];
         }
 
-        return {pos:flat, norms:norms};
+        return {pos:flat, norms:norms, bbox:{min:min, max:max}};
     };
 
-    module.SurfDelegate = function(dataview, opts) {
-        opts = opts || {};
-        // Owning viewer - used to look up per-viewer Surface instances so that
-        // multiple viewers don't reparent the same THREE.Group into different
-        // scenes (Three.js objects can have only one parent).
-        this.viewer = opts.viewer || null;
+    // The extent of the flattened surface in world coordinates, as
+    // ``{min:[x,y,z], max:[x,y,z]}``, or null if this surface has no flatmap
+    // (or has not finished loading).
+    //
+    // The flat vertices live in the mixSurfs1 attribute and only reach world
+    // space through the meshes' matrices, which carry the flattening rotation,
+    // the pivot and the shift. Those are rotations by multiples of 90 degrees
+    // for a flat surface, so transforming the corners of the cached extent is
+    // exact; a half-folded pivot would over-estimate it, which is harmless
+    // since the framing this feeds is only meaningful once flattened.
+    module.Surface.prototype.flatBBox = function() {
+        if (this.sheets.length == 0)
+            return null;
+
+        this.object.updateMatrixWorld(true);
+        var min = [Infinity, Infinity, Infinity];
+        var max = [-Infinity, -Infinity, -Infinity];
+        var corner = new THREE.Vector3();
+        var found = false;
+
+        for (var name in this.sheets[0]) {
+            var mesh = this.sheets[0][name];
+            var hemi = this.hemis[name];
+            if (mesh === undefined || hemi === undefined ||
+                    hemi.flatbbox === undefined)
+                continue;
+            found = true;
+            var lo = hemi.flatbbox.min, hi = hemi.flatbbox.max;
+            for (var c = 0; c < 8; c++) {
+                corner.set(c & 1 ? hi[0] : lo[0],
+                           c & 2 ? hi[1] : lo[1],
+                           c & 4 ? hi[2] : lo[2]);
+                corner.applyMatrix4(mesh.matrixWorld);
+                var xyz = corner.toArray();
+                for (var j = 0; j < 3; j++) {
+                    if (xyz[j] < min[j]) min[j] = xyz[j];
+                    if (xyz[j] > max[j]) max[j] = xyz[j];
+                }
+            }
+        }
+
+        return found ? {min:min, max:max} : null;
+    };
+
+    // flatBBox for the pose the flat view puts the surface in -- flattened,
+    // pivoted 180 and not shifted -- whatever pose it is in now.
+    //
+    // flatBBox measures through the meshes' current matrices, which describe
+    // the flatmap only while the surface is flat. This poses the pivot groups
+    // the way setMix (fully flat), setPivot(180) and setShift(0) would,
+    // measures, and puts them back, all before anything is drawn: so the
+    // viewer can know where the flatmap will be before it is first flattened.
+    // Those three setters are the only things that move the pivot groups.
+    module.Surface.prototype.flatViewBBox = function() {
+        var sides = {left: 1, right: -1}, saved = {}, name;
+        for (name in this.pivots) {
+            var p = this.pivots[name];
+            saved[name] = {front: p.front.rotation.clone(),
+                           back: p.back.rotation.clone(),
+                           shift: p.front.position.clone()};
+            p.back.rotation.x = -Math.PI / 2;                  // setMix, flat
+            p.front.rotation.z = 0;                            // setPivot(180)
+            p.back.rotation.z = Math.PI * sides[name] / 2;
+            p.front.position.x = 0;                            // setShift(0)
+        }
+        var box = this.flatBBox();
+        for (name in saved) {
+            this.pivots[name].front.rotation.copy(saved[name].front);
+            this.pivots[name].back.rotation.copy(saved[name].back);
+            this.pivots[name].front.position.copy(saved[name].shift);
+        }
+        this.object.updateMatrixWorld(true);
+        return box;
+    };
+
+    module.SurfDelegate = function(dataview) {
         this.object = new THREE.Group();
         this.object.name = "SurfDelegate";
 
@@ -745,10 +907,7 @@ var mriview = (function(module) {
             this.ui.remove(this.surf.ui);
         }
         var subj = dataview.data[0].subject;
-        // Prefer the per-viewer Surface registry (multi-viewer mode); fall back
-        // to the global single-viewer `subjects` dict for back-compat.
-        var subjReg = (this.viewer && this.viewer.subjects) ? this.viewer.subjects : subjects;
-        this.surf = subjReg[subj];
+        this.surf = subjects[subj];
         this.surf.init(dataview);
         this.object.add(this.surf.object);
         
@@ -770,6 +929,12 @@ var mriview = (function(module) {
     }
     module.SurfDelegate.prototype.setMix = function(mix) {
         return this.surf.setMix(mix);
+    }
+    module.SurfDelegate.prototype.flatBBox = function() {
+        return this.surf.flatBBox();
+    }
+    module.SurfDelegate.prototype.flatViewBBox = function() {
+        return this.surf.flatViewBBox();
     }
     module.SurfDelegate.prototype.setPivot = function(pivot) {
         return this.surf.setPivot(pivot);
@@ -882,21 +1047,6 @@ var mriview = (function(module) {
         this.mesh = new THREE.Mesh(this.sheets, null);
         this.object.add(this.mesh);
     }
-
-    module.Surface.prototype.setUniformIllumination = function(val) {
-        if (val === undefined)
-            return this.uniforms.emissive.value.x == 1; // Check current state
-        
-        if (val) {
-            this.uniforms.diffuse.value.set(0, 0, 0);
-            this.uniforms.specular.value.set(0, 0, 0);
-            this.uniforms.emissive.value.set(1, 1, 1);
-        } else {
-            this.uniforms.diffuse.value.set(.8, .8, .8);
-            this.uniforms.specular.value.set(.005, .005, .005);
-            this.uniforms.emissive.value.set(.2, .2, .2);
-        }
-    };
 
     return module;
 }(mriview || {}));

@@ -25,10 +25,11 @@ from .utils import get_cortical_mask, get_mapper, get_dropout
 from . import polyutils
 from .openctm import CTMfile
 
-class BrainCTM(object):
+class BrainCTM:
     def __init__(self, subject, decimate=False):
         self.subject = subject
         self.types = []
+        self.has_volume = False
 
         left, right = db.get_surf(subject, "fiducial")
         try:
@@ -42,6 +43,7 @@ class BrainCTM(object):
                 self.left = DecimatedHemi(left[0], left[1], fleft[1], pia=pleft[0])
                 self.right = DecimatedHemi(right[0], right[1], fright[1], pia=pright[0])
                 self.addSurf("wm", addtype=False, renorm=False)
+                self.has_volume = True
             except IOError:
                 self.left = DecimatedHemi(left[0], left[1], fleft[1])
                 self.right = DecimatedHemi(right[0], right[1], fright[1])
@@ -52,6 +54,7 @@ class BrainCTM(object):
                 self.left = Hemi(pleft[0], left[1])
                 self.right = Hemi(pright[0], right[1])
                 self.addSurf("wm", addtype=False, renorm=False)
+                self.has_volume = True
             except IOError:
                 self.left = Hemi(left[0], left[1])
                 self.right = Hemi(right[0], right[1])
@@ -111,6 +114,43 @@ class BrainCTM(object):
         except AttributeError:
             self.left.aux[:,1] = npz.left
             self.right.aux[:,1] = npz.right
+
+    def addEquivolumeAreas(self, **kwargs):
+        """Load the vertex areas the viewer's equivolume depth sampling needs.
+
+        They ride in the two spare components of ``auxdat`` -- ``x`` is the
+        medial wall mask and ``y`` the curvature -- rather than taking vertex
+        attribute slots of their own, which the surface shaders are already
+        right up against.
+        """
+        if not self.has_volume:
+            return
+        npz = db.get_surfinfo(self.subject, type='equivolume_areas', **kwargs)
+        try:
+            self.left.aux[:,2] = npz['wm_left'][self.left.mask]
+            self.left.aux[:,3] = npz['pia_left'][self.left.mask]
+            self.right.aux[:,2] = npz['wm_right'][self.right.mask]
+            self.right.aux[:,3] = npz['pia_right'][self.right.mask]
+        except AttributeError:
+            self.left.aux[:,2] = npz['wm_left']
+            self.left.aux[:,3] = npz['pia_left']
+            self.right.aux[:,2] = npz['wm_right']
+            self.right.aux[:,3] = npz['pia_right']
+        npz.close()
+
+    def addBumpyFlat(self, **kwargs):
+        """Load the relief that gives the flatmap its bumps.
+
+        Each vertex gets a (0, 0, height) offset from its position on the flat
+        white matter surface, in flatmap units.
+        """
+        if self.flatlims is None or not self.has_volume:
+            return
+
+        npz = db.get_surfinfo(self.subject, type='bumpy_flatmap', **kwargs)
+        self.left.setBump(npz['bump_left'])
+        self.right.setBump(npz['bump_right'])
+        npz.close()
 
     def save(self, path, method='mg2', external_svg=None, 
              overlays_available=None, **kwargs):
@@ -196,11 +236,14 @@ class BrainCTM(object):
                 fp.write(svg.toxml())
         return ptmap
 
-class Hemi(object):
+class Hemi:
     def __init__(self, pts, polys, norms=None):
-        self.tf = tempfile.NamedTemporaryFile()
-        self.tf.name = bytes(self.tf.name, 'ascii')
-        self.ctm = CTMfile(self.tf.name, "w")
+        # On Windows a NamedTemporaryFile cannot be opened a second time while
+        # the Python handle is open, so close it and let the CTM library open it
+        self.tf = tempfile.NamedTemporaryFile(delete = False)
+        self.tf.close()
+        self.tfName = os.fsencode(self.tf.name)
+        self.ctm = CTMfile(self.tfName, "w")
 
         self.ctm.setMesh(pts.astype(np.float32),
                          polys.astype(np.uint32),
@@ -209,6 +252,7 @@ class Hemi(object):
         self.pts = pts
         self.polys = polys
         self.flat = None
+        self.bump = None
         self.surfs = {}
         self.aux = np.zeros((len(self.ctm), 4))
 
@@ -229,11 +273,31 @@ class Hemi(object):
         self.ctm.addUV(pts[:,:2].astype(float), 'uv')
         self.flat = pts[:,:2]
 
+    def setBump(self, offsets):
+        '''Bumpy flatmap offsets, padded to the four components a ctm attribute
+        map always has.'''
+        self.bump = np.hstack([offsets, np.zeros((len(offsets), 1))])
+
     def save(self, **kwargs):
         self.ctm.addAttrib(self.aux, 'auxdat')
+        if self.bump is not None:
+            self.ctm.addAttrib(self.bump, 'flatoffset')
+
+        # OpenCTM only has eight attribute map slots. Two go to auxdat and the
+        # bumpy flatmap offsets and one to the white matter surface, so a viewer
+        # can carry at most five extra surfaces.
+        if len(self.ctm.attribs) > 8:
+            raise ValueError(
+                "too many surfaces for one ctm file: %d attribute maps, and "
+                "OpenCTM allows 8. Pass fewer entries in `types`. (%s)"
+                % (len(self.ctm.attribs), ", ".join(self.ctm.attribs)))
         self.ctm.save(**kwargs)
-        ctm = CTMfile(self.tf.name)
-        return ctm.getMesh(), self.tf.read()
+        ctm = CTMfile(self.tfName)
+        mesh = ctm.getMesh()
+        with open(self.tf.name, 'rb') as fp:
+            binary = fp.read()
+        os.unlink(self.tf.name)
+        return mesh, binary
 
 class DecimatedHemi(Hemi):
     def __init__(self, pts, polys, fpolys, pia=None):
@@ -258,16 +322,19 @@ class DecimatedHemi(Hemi):
         idxmap[mask] = np.arange(mask.sum()).astype(np.uint32)
         #norms = polyutils.Surface(pts, polys).normals[mask]
         basepts = pts[mask] if pia is None else pia[mask]
-        super(DecimatedHemi, self).__init__(basepts, idxmap[allpolys])
+        super().__init__(basepts, idxmap[allpolys])
         self.aux[idxmap[mwidx], 0] = 1
         self.mask = mask
         self.idxmap = idxmap
 
     def setFlat(self, pts):
-        super(DecimatedHemi, self).setFlat(pts[self.mask])
+        super().setFlat(pts[self.mask])
 
     def addSurf(self, pts, **kwargs):
-        super(DecimatedHemi, self).addSurf(pts[self.mask], **kwargs)
+        super().addSurf(pts[self.mask], **kwargs)
+
+    def setBump(self, offsets):
+        super().setBump(offsets[self.mask])
 
 def make_pack(outfile, subj, types=("inflated",), method='raw', level=0,
               decimate=False, disp_layers=['rois'], 
@@ -281,6 +348,8 @@ def make_pack(outfile, subj, types=("inflated",), method='raw', level=0,
 
     ctm = BrainCTM(subj, decimate=decimate)
     ctm.addCurvature()
+    ctm.addEquivolumeAreas()
+    ctm.addBumpyFlat()
     for name in types:
         ctm.addSurf(name)
 
@@ -306,11 +375,12 @@ def read_pack(ctmfile):
 
         for start, end in zip(offset[:-1], offset[1:]):
             ctmfp.seek(start)
-            tf = tempfile.NamedTemporaryFile()
+            tf = tempfile.NamedTemporaryFile(delete = False)
             tf.write(ctmfp.read(end-start))
-            tf.seek(0)
+            tf.close()
             ctm = CTMfile(tf.name, "r")
             pts, polys, norms = ctm.getMesh()
             meshes.append((pts, polys))
+            os.unlink(tf.name)
 
     return meshes

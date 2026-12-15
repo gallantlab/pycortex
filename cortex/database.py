@@ -1,6 +1,7 @@
 """
 Contains a singleton object `db` of type `Database` which allows easy access to surface files, anatomical images, and transforms that are stored in the pycortex filestore.
 """
+from __future__ import annotations
 import copy
 import functools
 import glob
@@ -10,14 +11,32 @@ import re
 import shutil
 import tempfile
 import warnings
-from builtins import input
 from hashlib import sha1
+from typing import Literal, Union, Optional, TypedDict, TYPE_CHECKING, overload, cast
 
 import numpy as np
+import numpy.typing as npt
 
 from . import options
+from .xfm import Transform
+if TYPE_CHECKING:
+    from cortex.dataset.dataset import Dataset
+    from cortex.dataset.views import Vertex
+    from cortex.svgoverlay import SVGOverlay
 
 default_filestore = options.config.get('basic', 'filestore')
+
+class PathsType(TypedDict):
+    surfs: dict[str, dict[str, str]]
+    xfms: list[str]
+    xfmdir: str
+    anats: str
+    surfinfo: str
+    masks: str
+    rois: str
+    overlays: str
+    views: list[str]
+    surf2surf: str
 
 
 def _memo(fn):
@@ -33,12 +52,12 @@ def _memo(fn):
 
     return memofn
 
-class SubjectDB(object):
-    def __init__(self, subj, filestore=default_filestore):
+class SubjectDB:
+    def __init__(self, subj: str, filestore: str = default_filestore):
         self.subject = subj
         self._warning = None
-        self._transforms = None
-        self._surfaces = None
+        self._transforms: Optional[XfmDB] = None
+        self._surfaces: Optional[SurfaceDB] = None
         self.filestore = filestore
 
         try:
@@ -48,21 +67,21 @@ class SubjectDB(object):
             pass
 
     @property
-    def transforms(self):
+    def transforms(self) -> XfmDB:
         if self._transforms is not None:
             return self._transforms
         self._transforms = XfmDB(self.subject, filestore=self.filestore)
         return self._transforms
 
     @property
-    def surfaces(self):
+    def surfaces(self) -> SurfaceDB:
         if self._surfaces is not None:
             return self._surfaces
         self._surfaces = SurfaceDB(self.subject, filestore=self.filestore)
         return self._surfaces
 
-class SurfaceDB(object):
-    def __init__(self, subj, filestore=default_filestore):
+class SurfaceDB:
+    def __init__(self, subj: str, filestore: str = default_filestore):
         self.subject = subj
         self.types = {}
         db = Database(filestore)
@@ -75,41 +94,74 @@ class SurfaceDB(object):
     def __dir__(self):
         return list(self.types.keys())
 
-    def __getattr__(self, attr):
-        if attr in self.types:
-            return self.types[attr]
+    def __getitem__(self, name: str) -> 'Surf':
+        """Return the surface named `name`.
+
+        Item access works for any surface name, including names that are not
+        valid python identifiers (e.g. ``surfaces['flat-orig']``).
+        """
+        try:
+            return self.types[name]
+        except KeyError:
+            raise KeyError("Subject {subj} has no surface '{name}'. Available "
+                           "surfaces: {avail}".format(subj=self.subject, name=name,
+                                                      avail=', '.join(sorted(self.types.keys())))) from None
+
+    def __getattr__(self, attr: str):
+        if attr.startswith('__') and attr.endswith('__'):
+            raise AttributeError(attr)
+        types = self.__dict__.get('types', {})
+        if attr in types:
+            return types[attr]
         raise AttributeError(attr)
 
-class Surf(object):
-    def __init__(self, subject, surftype, filestore=default_filestore):
+class Surf:
+    def __init__(self, subject: str, surftype: str, filestore: str = default_filestore):
         self.subject, self.surftype = subject, surftype
         self.db = Database(filestore)
 
-    def get(self, hemisphere="both"):
+    def get(self, hemisphere: Literal['lh', 'rh', 'both'] = "both"):
         return self.db.get_surf(self.subject, self.surftype, hemisphere)
     
-    def show(self, hemisphere="both"):
+    def show(self, hemisphere: Literal['lh', 'rh', 'both'] = "both"):
         from mayavi import mlab
         pts, polys = self.db.get_surf(self.subject, self.surftype, hemisphere, merge=True, nudge=True)
         return mlab.triangular_mesh(pts[:,0], pts[:,1], pts[:,2], polys)
 
-class XfmDB(object):
-    def __init__(self, subj, filestore=default_filestore):
+class XfmDB:
+    def __init__(self, subj: str, filestore: str = default_filestore):
         self.subject = subj
         self.filestore = filestore
-        self.xfms = Database(self.filestore).get_paths(subj)['xfms']
+        self.xfms: list[str] = Database(self.filestore).get_paths(subj)['xfms']
 
-    def __getitem__(self, name):
+    def __getitem__(self, name: str) -> 'XfmSet':
+        """Return the transform set named `name`.
+
+        Item access works for any transform name, including names that are not
+        valid python identifiers.
+        """
         if name in self.xfms:
             return XfmSet(self.subject, name, filestore=self.filestore)
-        raise AttributeError
+        raise KeyError("Subject {subj} has no transform '{name}'. Available "
+                       "transforms: {avail}".format(subj=self.subject, name=name,
+                                                    avail=', '.join(sorted(self.xfms))))
+
+    def __dir__(self):
+        return list(self.xfms)
+
+    def __getattr__(self, attr: str) -> 'XfmSet':
+        if attr.startswith('__') and attr.endswith('__'):
+            raise AttributeError(attr)
+        if attr in self.__dict__.get('xfms', []):
+            return XfmSet(self.subject, attr, filestore=self.filestore)
+        raise AttributeError(attr)
     
     def __repr__(self):
         xfms = "\n".join(sorted(self.xfms))
         return f"Available transforms for {self.subject}:\n{xfms}"
 
-class XfmSet(object):
-    def __init__(self, subj, name, filestore=default_filestore):
+class XfmSet:
+    def __init__(self, subj: str, name: str, filestore: str = default_filestore):
         self.subject = subj
         self.name = name
         jspath = os.path.join(filestore, subj, 'transforms', name, 'matrices.xfm')
@@ -118,30 +170,44 @@ class XfmSet(object):
         self.masks = MaskSet(subj, name, filestore=filestore)
         self.db = Database(filestore)
     
-    def __getattr__(self, attr):
-        if attr in self._jsdat:
+    def __getitem__(self, name: str) -> Transform:
+        """Return the transform of type `name` (e.g. ``'coord'`` or ``'magnet'``)."""
+        if name in self._jsdat:
+            return self.db.get_xfm(self.subject, self.name, name)
+        raise KeyError("Transform {xfm} for subject {subj} has no type '{name}'. "
+                       "Available types: {avail}".format(xfm=self.name, subj=self.subject,
+                                                         name=name,
+                                                         avail=', '.join(sorted(self._jsdat.keys()))))
+
+    def __dir__(self):
+        return list(self._jsdat.keys())
+
+    def __getattr__(self, attr: str) -> Transform:
+        if attr.startswith('__') and attr.endswith('__'):
+            raise AttributeError(attr)
+        if attr in self.__dict__.get('_jsdat', {}):
             return self.db.get_xfm(self.subject, self.name, attr)
-        raise AttributeError
+        raise AttributeError(attr)
     
     def __repr__(self):
         return "Types: {types}".format(types=", ".join(self._jsdat.keys()))
 
-class MaskSet(object):
-    def __init__(self, subj, name, filestore=default_filestore):
+class MaskSet:
+    def __init__(self, subj: str, name: str, filestore: str = default_filestore):
         self.subject = subj
         self.xfmname = name
         maskform = Database(filestore).get_paths(subj)['masks']
         maskpath = maskform.format(xfmname=name, type='*')
-        self._masks = dict((os.path.split(path)[1][5:-7], path) for path in glob.glob(maskpath))
+        self._masks: dict[str, str] = {os.path.split(path)[1][5:-7]: path for path in glob.glob(maskpath)}
 
-    def __getitem__(self, item):
+    def __getitem__(self, item: str) -> npt.NDArray:
         import nibabel
-        return nibabel.load(self._masks[item]).get_fdata().T
+        return cast(nibabel.Nifti1Image, nibabel.load(self._masks[item])).get_fdata().T
 
     def __repr__(self):
         return "Masks: [{types}]".format(types=', '.join(self._masks.keys()))
 
-class Database(object):
+class Database:
     """
     Database()
 
@@ -151,22 +217,54 @@ class Database(object):
     ----------
     This database object dynamically generates handles to all subjects within the filestore.
     """
-    def __init__(self, filestore=default_filestore):
+    def __init__(self, filestore: str=default_filestore):
         self.filestore = filestore
-        self._subjects = None
-        self.auxfile = None
+        self._subjects: Optional[dict[str, SubjectDB]] = None
+        # Side channel set by Dataset.from_file and cortex.webgl.show: a Dataset
+        # standing in for the filestore, so views can resolve surfaces and
+        # transforms out of the .hdf they were loaded from.
+        self.auxfile: Optional["Dataset"] = None
     
-    def __repr__(self):
+    def __repr__(self) -> str:
         subjs = "\n   ".join(sorted(self.subjects.keys()))
         return """Pycortex database\n  Subjects:\n   {subjs}""".format(subjs=subjs)
     
-    def __getattr__(self, attr):
+    def __getitem__(self, subject: str) -> SubjectDB:
+        """Return a handle to `subject`.
+
+        Unlike attribute access (``db.S1``), item access works for any subject
+        name, including names that are not valid python identifiers::
+
+            db['S1-test']
+        """
+        try:
+            subj = self.subjects[subject]
+        except KeyError:
+            raise KeyError("Subject '{subj}' not found in filestore {store}. Available "
+                           "subjects: {avail}".format(subj=subject, store=self.filestore,
+                                                      avail=', '.join(sorted(self.subjects.keys())))) from None
+        if subj._warning is not None:
+            warnings.warn(subj._warning)
+        return subj
+
+    def __contains__(self, subject: str) -> bool:
+        return subject in self.subjects
+
+    def __iter__(self):
+        return iter(sorted(self.subjects.keys()))
+
+    def __getattr__(self, attr: str):
+        # Never look up dunder attributes in the filestore: doing so would
+        # recurse through `subjects` while the object is being constructed,
+        # copied, or pickled.
+        if attr.startswith('__') and attr.endswith('__'):
+            raise AttributeError(attr)
         if attr in self.subjects:
-            if self.subjects[attr]._warning is not None:
-                warnings.warn(self.subjects[attr]._warning)
-            return self.subjects[attr]
-        else:
-            raise AttributeError
+            return self[attr]
+        raise AttributeError(
+            "'{attr}' is not an attribute of the pycortex database, and no such subject "
+            "exists in the filestore. Note that subject names that are not valid python "
+            "identifiers (e.g. 'S1-test') must be accessed as db['{attr}'].".format(attr=attr))
     
     def __dir__(self):
         return ["save_xfm","get_xfm", "get_surf", "get_anat", "get_surfinfo", "subjects", # "get_paths", # Add?
@@ -174,13 +272,13 @@ class Database(object):
                 'get_mri_surf2surf_matrix'] + list(self.subjects.keys())
 
     @property
-    def subjects(self):
+    def subjects(self) -> dict[str, SubjectDB]:
         if self._subjects is not None:
             return self._subjects
         subjs = os.listdir(os.path.join(self.filestore))
         subjs = [s for s in subjs if os.path.isdir(os.path.join(self.filestore, s))]
         subjs = sorted(subjs)
-        self._subjects = dict([(sname, SubjectDB(sname, filestore=self.filestore)) for sname in subjs])
+        self._subjects = {sname: SubjectDB(sname, filestore=self.filestore) for sname in subjs}
         return self._subjects
 
     def reload_subjects(self):
@@ -188,7 +286,7 @@ class Database(object):
         self._subjects = None
         self.subjects
 
-    def get_anat(self, subject, type='raw', xfmname=None, recache=False, order=1, **kwargs):
+    def get_anat(self, subject: str, type: Literal['raw', 'brainmask', 'whitematter', 'voxelize'] ='raw', xfmname: Optional[str]=None, recache: bool=False, order: Literal[0, 1, 2, 3, 4, 5]=1, **kwargs):
         """Return anatomical information from the filestore. Anatomical information is defined as
         any volume-space anatomical information pertaining to the subject, such as T1 image,
         white matter masks, etc. Volumes not found in the database will be automatically generated.
@@ -214,12 +312,13 @@ class Database(object):
         anatfile = anatform.format(type=type, opts=opts, ext="nii.gz")
 
         if not os.path.exists(anatfile) or recache:
+            # TODO: does `raw` enter this block?
             print("Generating %s anatomical..."%type)
             from . import anat
             getattr(anat, type)(anatfile, subject, **kwargs)
 
         import nibabel
-        anatnib = nibabel.load(anatfile)
+        anatnib = cast(nibabel.Nifti1Image, nibabel.load(anatfile))
 
         if xfmname is None:
             return anatnib
@@ -227,7 +326,8 @@ class Database(object):
         from . import volume
         return volume.anat2epispace(anatnib.get_fdata().T.astype(float), subject, xfmname, order=order)
 
-    def get_surfinfo(self, subject, type="curvature", recache=False, **kwargs):
+    def get_surfinfo(self, subject: str, type: str="curvature",
+                     recache: bool=False, **kwargs) -> Union[Vertex, np.lib.npyio.NpzFile]:
         """Return auxiliary surface information from the filestore. Surface info is defined as 
         anatomical information specific to a subject in surface space. A Vertex class will be returned
         as necessary. Info not found in the filestore will be automatically generated.
@@ -257,7 +357,7 @@ class Database(object):
         if len(kwargs) > 0:
             opts = "[%s]"%','.join(["%s=%s"%i for i in kwargs.items()])
         try:
-            self.auxfile.get_surf(subject, "fiducial")
+            self.auxfile.get_surf(subject, "fiducial")  # type: ignore[union-attr]
             surfifile = os.path.join(self.get_cache(subject),"%s%s.npz"%(type, opts)) 
         except (AttributeError, IOError):
             surfiform = self.get_paths(subject)['surfinfo']
@@ -279,8 +379,8 @@ class Database(object):
             return Vertex(verts, subject)
         return npz
     
-    def get_mri_surf2surf_matrix(self, subject, surface_type, hemi='both', 
-                                 fs_subj=None, target_subj='fsaverage', 
+    def get_mri_surf2surf_matrix(self, subject: str, surface_type: str, hemi: Literal['lh', 'rh', 'both']='both',
+                                 fs_subj: Optional[str]=None, target_subj: str='fsaverage',
                                  **kwargs):
         """Get matrix generated by surf2surf to map one subject's surface to another's
 
@@ -331,6 +431,7 @@ class Database(object):
         if not os.path.exists(fdir):
             print("Creating surf2surf directory for subject %s"%(subject))
             os.makedirs(fdir)
+        hemis: list[Literal['lh', 'rh']]
         if hemi == 'both':
             hemis = ['lh', 'rh']
         else:
@@ -346,7 +447,7 @@ class Database(object):
                 save_sparse_array(fpath, tmp, h, mode='a')
         return mats
 
-    def get_overlay(self, subject, overlay_file=None, **kwargs):
+    def get_overlay(self, subject: str, overlay_file: Optional[str]=None, **kwargs) -> SVGOverlay:
         from . import svgoverlay
         pts, polys = self.get_surf(subject, "flat", merge=True, nudge=True)
 
@@ -374,7 +475,7 @@ class Database(object):
             overlay_file = paths['overlays']
         return svgoverlay.get_overlay(subject, overlay_file, pts, polys, **kwargs)
     
-    def save_xfm(self, subject, name, xfm, xfmtype="magnet", reference=None):
+    def save_xfm(self, subject: str, name: str, xfm: npt.NDArray[np.floating], xfmtype: str="magnet", reference: Optional[str]=None):
         """
         Load a transform into the surface database. If the transform exists already, update it
         If it does not exist, copy the reference epi into the filestore and insert.
@@ -409,7 +510,7 @@ class Database(object):
             if reference is None:
                 raise ValueError("Please specify a reference")
             fpath = os.path.join(path, "reference.nii.gz")
-            nib = nibabel.load(reference)
+            nib = cast(nibabel.Nifti1Image, nibabel.load(reference))
             data = nib.get_fdata()
             if len(data.shape) > 3:
                 import warnings
@@ -420,7 +521,7 @@ class Database(object):
 
             jsdict = dict()
 
-        nib = nibabel.load(os.path.join(path, "reference.nii.gz"))
+        nib = cast(nibabel.Nifti1Image, nibabel.load(os.path.join(path, "reference.nii.gz")))
         if xfmtype == "magnet":
             jsdict['magnet'] = np.array(xfm).tolist()
             jsdict['coord'] = np.dot(np.linalg.inv(nib.affine), xfm).tolist()
@@ -435,7 +536,7 @@ class Database(object):
         with open(fname, "w") as fp:
             json.dump(jsdict, fp, sort_keys=True, indent=4)
     
-    def get_xfm(self, subject, name, xfmtype="coord"):
+    def get_xfm(self, subject: str, name: str, xfmtype: str="coord") -> Transform:
         """Retrieves a transform from the filestore
 
         Parameters
@@ -447,10 +548,9 @@ class Database(object):
         xfmtype : str, optional
             Type of transform to return. Defaults to coord.
         """
-        from .xfm import Transform
         if xfmtype == 'coord':
             try:
-                return self.auxfile.get_xfm(subject, name)
+                return self.auxfile.get_xfm(subject, name)  # type: ignore[union-attr]
             except (AttributeError, IOError):
                 pass
 
@@ -464,8 +564,26 @@ class Database(object):
             xfmdict = json.load(f)
         return Transform(xfmdict[xfmtype], reference)
 
+    # TODO: forcing '*' WILL cause issues. Look for all instances of merge=True !
+    @overload
+    def get_surf(self, subject: str, type: str, hemisphere: Literal['both']='both', *, merge: Literal[True], nudge: bool=False) -> tuple[npt.NDArray[np.floating], npt.NDArray[np.integer]]:
+        ...
+
+    @overload
+    def get_surf(self, subject: str, type: str, hemisphere: Literal['both']='both', merge: Literal[False]=False, nudge: bool=False) -> tuple[tuple[npt.NDArray[np.floating], npt.NDArray[np.integer]], tuple[npt.NDArray[np.floating], npt.NDArray[np.integer]]]:
+        ...
+
+    @overload
+    def get_surf(self, subject: str, type: str, hemisphere: Literal['lh', 'rh'], merge: bool=False, nudge: bool=False) -> tuple[npt.NDArray[np.floating], npt.NDArray[np.integer]]:
+        ...
+
+    # Fallthrough case for the recursive call
+    @overload
+    def get_surf(self, subject: str, type: str, hemisphere: Literal['lh', 'rh', 'both']="both", merge: bool=False, nudge: bool=False) -> Union[tuple[tuple[npt.NDArray[np.floating], npt.NDArray[np.integer]], tuple[npt.NDArray[np.floating], npt.NDArray[np.integer]]], tuple[npt.NDArray[np.floating], npt.NDArray[np.integer]]]:
+        ...
+
     @_memo
-    def get_surf(self, subject, type, hemisphere="both", merge=False, nudge=False):
+    def get_surf(self, subject: str, type: str, hemisphere: Literal['lh', 'rh', 'both']="both", merge: bool=False, nudge: bool=False) -> Union[tuple[tuple[npt.NDArray[np.floating], npt.NDArray[np.integer]], tuple[npt.NDArray[np.floating], npt.NDArray[np.integer]]], tuple[npt.NDArray[np.floating], npt.NDArray[np.integer]]]:
         '''Return the surface pair for the given subject, surface type, and hemisphere.
 
         Parameters
@@ -491,14 +609,14 @@ class Database(object):
             For single hemisphere
         '''
         try:
-            return self.auxfile.get_surf(subject, type, hemisphere, merge=merge, nudge=nudge)
+            return self.auxfile.get_surf(subject, type, hemisphere, merge=merge, nudge=nudge)  # type: ignore[union-attr]
         except (AttributeError, IOError):
             pass
 
         files = self.get_paths(subject)['surfs']
 
         if hemisphere.lower() == "both":
-            left, right = [ self.get_surf(subject, type, hemisphere=h) for h in ["lh", "rh"]]
+            left, right = [ self.get_surf(subject, type, hemisphere=cast(Literal['lh', 'rh'], h)) for h in ["lh", "rh"]]
             if type != "fiducial" and nudge:
                 left[0][:,0] -= left[0].max(0)[0]
                 right[0][:,0] -= right[0].min(0)[0]
@@ -509,7 +627,8 @@ class Database(object):
                 return pts, polys
 
             return left, right
-        elif hemisphere.lower() in ("lh", "left"):
+        hemi: Literal['lh', 'rh']
+        if hemisphere.lower() in ("lh", "left"):
             hemi = "lh"
         elif hemisphere.lower() in ("rh", "right"):
             hemi = "rh"
@@ -528,7 +647,7 @@ class Database(object):
         except KeyError:
             raise IOError(f"Surface type '{type}' not found for {hemi} hemisphere of subject '{subject}'")
 
-    def save_mask(self, subject, xfmname, type, mask):
+    def save_mask(self, subject: str, xfmname: str, type: str, mask: npt.NDArray[np.bool]) -> None:
         fname = self.get_paths(subject)['masks'].format(xfmname=xfmname, type=type)
         if os.path.exists(fname):
             raise IOError('Refusing to overwrite existing mask')
@@ -537,23 +656,23 @@ class Database(object):
         xfm = self.get_xfm(subject, xfmname)
         if xfm.shape != mask.shape:
             raise ValueError("Invalid mask shape: must match shape of reference image")
-        affine = xfm.reference.affine
+        affine = xfm.reference_nifti.affine
         nib = nibabel.Nifti1Image(mask.astype(np.uint8).T, affine)
         nib.to_filename(fname)
 
-    def get_mask(self, subject, xfmname, type='thick'):
+    def get_mask(self, subject: str, xfmname: str, type: str='thick') -> npt.NDArray[np.bool]:
         if hasattr(type, 'decode'):
             type = type.decode('utf8')        
 
         try:
-            self.auxfile.get_mask(subject, xfmname, type)
+            self.auxfile.get_mask(subject, xfmname, type)  # type: ignore[union-attr]
         except (AttributeError, IOError):
             pass
 
         fname = self.get_paths(subject)['masks'].format(xfmname=xfmname, type=type)
         try:
             import nibabel
-            nib = nibabel.load(fname)
+            nib = cast(nibabel.Nifti1Image, nibabel.load(fname))
             return nib.get_fdata().T != 0
         except IOError:
             print('Mask not found, generating...')
@@ -562,7 +681,7 @@ class Database(object):
             self.save_mask(subject, xfmname, type, mask)
             return mask
 
-    def get_shared_voxels(self, subject, xfmname, hemi="both", merge=True, use_astar=True, recache=False):
+    def get_shared_voxels(self, subject: str, xfmname: str, hemi: Literal['lh', 'rh', 'both']="both", merge: bool=True, use_astar: bool=True, recache: bool=False):
         """Get an array indicating which vertices are inappropriately mapped to the same voxel.
 
         For a given transform and surface, returns an array containing a list of vertices which 
@@ -572,7 +691,7 @@ class Database(object):
         """
         # Test for packed subjects
         try:
-            voxels = self.auxfile.get_shared_voxels(subject, xfmname, hemi=hemi, merge=merge, use_astar=use_astar)
+            voxels = self.auxfile.get_shared_voxels(subject, xfmname, hemi=hemi, merge=merge, use_astar=use_astar)  # type: ignore[union-attr]
             return voxels
         except (AttributeError, IOError):
             pass
@@ -588,7 +707,7 @@ class Database(object):
             voxels = np.load(shared_voxel_file)
             return voxels
 
-    def get_coords(self, subject, xfmname, hemisphere="both", magnet=None):
+    def get_coords(self, subject: str, xfmname: str, hemisphere: Literal['lh', 'rh', 'both']="both", magnet: Optional[npt.NDArray]=None) -> list[npt.NDArray[np.floating]]:
         """Calculate the coordinates of each vertex in the epi space by transforming the fiducial to the coordinate space
 
         Parameters
@@ -609,22 +728,35 @@ class Database(object):
             xfm = self.get_xfm(subject, xfmname, xfmtype="magnet")
             xfm = np.linalg.inv(magnet) * xfm
 
-        coords = []
+        coords: list[npt.NDArray[np.floating]] = []
         vtkTmp = self.get_surf(subject, "fiducial", hemisphere=hemisphere, nudge=False)
         if not isinstance(vtkTmp,(tuple,list)):
             vtkTmp = [vtkTmp]
+        pts: npt.NDArray[np.floating]
+        polys: npt.NDArray[np.integer]
         for pts, polys in vtkTmp:
             wpts = np.vstack([pts.T, np.ones(len(pts))])
             coords.append(np.dot(xfm.xfm, wpts)[:3].round().astype(int).T)
 
         return coords
 
-    def get_cache(self, subject):
+    def get_cache(self, subject: str) -> str:
+        """Get (creating if necessary) the cache directory for a subject.
+
+        By default, this is a "cache" subdirectory inside the subject's
+        filestore entry. This can be overridden by setting the ``cache``
+        option under ``[basic]`` in the pycortex config file (see
+        :file:`cortex/defaults.cfg`), in which case the cache directory
+        becomes ``{cache}/{subject}/cache``.
+        """
         try:
-            self.auxfile.get_surf(subject, "fiducial")
+            self.auxfile.get_surf(subject, "fiducial")  # type: ignore[union-attr]
             #generate the hashed name of the filename and subject as the directory name
             import hashlib
-            hashname = "pycx_%s"%hashlib.md5(self.auxfile.h5.filename).hexdigest()[-8:]
+            # md5 needs bytes: passing the str filename raised an uncaught TypeError,
+            # so this path could never have completed.
+            filename = self.auxfile.h5.filename  # type: ignore[union-attr]
+            hashname = "pycx_%s"%hashlib.md5(filename.encode()).hexdigest()[-8:]
             cachedir = os.path.join(tempfile.gettempdir(), hashname, subject)
         except (AttributeError, IOError):
             try:
@@ -639,7 +771,7 @@ class Database(object):
             os.makedirs(cachedir)
         return cachedir
 
-    def clear_cache(self, subject, clear_all_caches=True):
+    def clear_cache(self, subject: str, clear_all_caches: bool=True) -> None:
         """Clears config-specified and default file caches for a subject.
         
         """
@@ -660,15 +792,16 @@ class Database(object):
                 shutil.rmtree(default_cachedir)
                 os.makedirs(default_cachedir)
 
-    def get_paths(self, subject):
+    def get_paths(self, subject: str) -> PathsType:
         """Get a dictionary with a list of all candidate filenames for associated data, such as roi overlays, flatmap caches, and ctm caches.
         """
         surfpath = os.path.join(self.filestore, subject, "surfaces")
 
-        if self.subjects[subject]._warning is not None:
-            warnings.warn(self.subjects[subject]._warning)
+        _warn = self.subjects[subject]._warning
+        if _warn is not None:
+            warnings.warn(_warn)
 
-        surfs = dict()
+        surfs: dict[str, dict[str, str]] = dict()
         for surf in os.listdir(surfpath):
             ssurf = os.path.splitext(surf)[0].split('_')
             name = '_'.join(ssurf[:-1])
@@ -683,7 +816,7 @@ class Database(object):
             os.makedirs(viewsdir)
         views = os.listdir(viewsdir)
 
-        filenames = dict(
+        filenames = PathsType(
             surfs=surfs,
             xfms=sorted(os.listdir(os.path.join(self.filestore, subject, "transforms"))),
             xfmdir=os.path.join(self.filestore, subject, "transforms", "{xfmname}", "matrices.xfm"),
@@ -698,7 +831,7 @@ class Database(object):
 
         return filenames
 
-    def make_subj(self, subject):
+    def make_subj(self, subject: str) -> None:
         if os.path.exists(os.path.join(self.filestore, subject)):
             if input("Are you sure you want to overwrite this existing subject?\n"
                      "This will delete all files for this subject in the filestore, "
@@ -714,7 +847,7 @@ class Database(object):
             except OSError:
                 print("Error making directory %s"%path)
     
-    def save_view(self,vw,subject,name,is_overwrite=False):
+    def save_view(self,vw,subject: str,name: str,is_overwrite: bool=False) -> None:
         """Set the view for an open webshow instance from a saved view
 
         Sets the view in a currently-open cortex.webshow instance (with handle `vw`)
@@ -766,7 +899,7 @@ class Database(object):
             view = json.load(fp)
         vw._set_view(**view)
 
-    def get_mnixfm(self, subject, xfm, template=None):
+    def get_mnixfm(self, subject: str, xfm: str, template: Optional[str]=None) -> npt.NDArray[np.floating]:
         """Get transform from the space specified by `xfm` to MNI space.
 
         Parameters
