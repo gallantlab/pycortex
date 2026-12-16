@@ -47,7 +47,7 @@ import shutil
 import tempfile
 import threading
 import time
-from typing import Any, Callable, Mapping, Optional, TypeVar
+from typing import Any, Callable, Iterator, Mapping, Optional, TypeVar
 
 T = TypeVar("T")
 
@@ -454,7 +454,7 @@ def headless_viewer(
     *,
     timeout: float = 60.0,
     download_dir: Optional[str] = None,
-):
+) -> Iterator[Any]:
     """Context manager that yields a connected ``JSMixer`` handle rendered in a
     headless Chromium browser.
 
@@ -642,7 +642,7 @@ def headless_multiviewer(
     windowsize: tuple[int, int] = (1280, 800),
     timeout: float = 60.0,
     download_dir: Optional[str] = None,
-):
+) -> Iterator[Any]:
     """Context manager that yields a connected ``JSMultiMixer`` handle rendered
     in a headless Chromium browser.
 

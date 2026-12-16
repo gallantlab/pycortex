@@ -11,6 +11,7 @@ cross-subject cursor synchronization.
 from __future__ import annotations
 
 import binascii
+import html as html_mod
 import inspect
 import json
 import math
@@ -21,6 +22,8 @@ import re
 import shutil
 import struct
 import threading
+import time
+import uuid
 import warnings
 import webbrowser
 from collections.abc import Mapping, Sequence
@@ -262,6 +265,7 @@ def _try_load_cached_surf2surf(
     fs_hub: str,
     expected_hub_n: tuple[int, int],
     expected_subj_n: tuple[int, int],
+    hub_cx_subj: Optional[str] = None,
 ) -> Optional[tuple[npt.NDArray[np.uint32], npt.NDArray[np.uint32], npt.NDArray[np.uint32], npt.NDArray[np.uint32]]]:
     """Fallback: derive vertex correspondence from a cached ``surf2surf`` HDF5 file."""
     from ..utils import load_sparse_array
@@ -270,13 +274,18 @@ def _try_load_cached_surf2surf(
         (fs_subj, fs_hub, False),
         (fs_hub, fs_subj, True),
     ):
-        try:
-            pattern = db.get_paths(subject)["surf2surf"].format(
-                source=src, target=tgt, surface_type="*"
-            )
-        except Exception:
-            continue
-        matches = sorted(glob(pattern))
+        lookup_subjs = [subject]
+        if reversed_dir and hub_cx_subj and hub_cx_subj in db.subjects:
+            lookup_subjs = [hub_cx_subj, subject]
+        matches: list[str] = []
+        for lookup_subj in lookup_subjs:
+            try:
+                pattern = db.get_paths(lookup_subj)["surf2surf"].format(
+                    source=src, target=tgt, surface_type="*"
+                )
+            except Exception:
+                continue
+            matches.extend(sorted(glob(pattern)))
         if not matches:
             continue
         for fpath in matches:
@@ -400,6 +409,7 @@ def build_surfmaps(
                 fs_hub_name,
                 expected_hub_n=(len(hub_lh), len(hub_rh)),
                 expected_subj_n=(len(fs2ctm_lh), len(fs2ctm_rh)),
+                hub_cx_subj=hub_name,
             )
             if s2s is None or int(ctm2fs_lh.max()) >= len(s2s[0]) or int(ctm2fs_rh.max()) >= len(s2s[1]):
                 blobs[subj] = pack_surfmap_bin(ctm2fs_lh, ctm2fs_rh)
@@ -552,10 +562,17 @@ def _auto_grid(n: int) -> tuple[int, int]:
 
 def _reference_dataset_from_subject(subject: str) -> dataset.Dataset:
     """Create a transparent curvature+ROI anatomy-only Dataset for ``subject``."""
+    if subject not in db.subjects:
+        raise ValueError(
+            f"Reference subject {subject!r} was not found in the pycortex filestore "
+            "(subject surfaces and overlays require a pycortex filestore entry). "
+            f"Import it first with `cortex.freesurfer.import_subj({subject!r})` "
+            f"or `cortex.download_subject({subject!r})`."
+        )
     try:
         lpts, _ = db.get_surf(subject, "fiducial", hemisphere="lh")
         rpts, _ = db.get_surf(subject, "fiducial", hemisphere="rh")
-    except IOError:
+    except (IOError, FileNotFoundError, KeyError):
         lpts, _ = db.get_surf(subject, "pia", hemisphere="lh")
         rpts, _ = db.get_surf(subject, "pia", hemisphere="rh")
     nverts = len(lpts) + len(rpts)
@@ -694,6 +711,28 @@ def _normalize_multi_inputs(
     return panel_specs, (nrows, ncols), effective_ref_pos
 
 
+def _anonymize_text(text: str, submap: Optional[Mapping[str, str]]) -> str:
+    """Replace original subject identifiers in ``text`` in a single pass."""
+    if not submap or not text:
+        return text
+    pattern = re.compile(
+        "|".join(re.escape(k) for k in sorted(submap, key=len, reverse=True))
+    )
+    return pattern.sub(lambda m: submap[m.group(0)], text)
+
+
+def _json_for_html_script(obj: Any) -> str:
+    """Serialize ``obj`` to JSON safe for embedding inside an inline ``<script>``."""
+    return (
+        json.dumps(obj)
+        .replace("&", "\\u0026")
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+    )
+
+
 def _namespace_package(
     pkg: Package,
     panel_idx: int,
@@ -721,6 +760,11 @@ def _namespace_package(
 
     meta = pkg.metadata(fmt=data_fmt, submap=dict(submap) if submap else None)
     for view in meta["views"]:
+        if submap:
+            if "name" in view:
+                view["name"] = _anonymize_text(str(view["name"]), submap)
+            if isinstance(view.get("desc"), str):
+                view["desc"] = _anonymize_text(view["desc"], submap)
         new_data: list[Any] = []
         for entry in view["data"]:
             if isinstance(entry, list):
@@ -816,7 +860,9 @@ def _prepare_multi_bundle(
             if submap and spec.get("auto_label_kind") == "ref":
                 lbl = f"{disp_subj} (Reference)"
             elif submap and spec.get("auto_label_kind") == "view":
-                lbl = f"{disp_subj}: {spec.get('first_view', '')}"
+                lbl = f"{disp_subj}: {_anonymize_text(str(spec.get('first_view', '')), submap)}"
+            elif submap:
+                lbl = _anonymize_text(str(lbl), submap)
             panels_payload.append(
                 {
                     "index": idx,
@@ -1008,11 +1054,11 @@ def show_multi(
     viewopts_json = "{}"
     _ready = threading.Event()
     _prepare_failure: list[BaseException] = []
-    post_name: queue.Queue[str] = queue.Queue()
-    post_done: queue.Queue[Optional[BaseException]] = queue.Queue()
+    captures_lock = threading.Lock()
+    pending_captures: dict[str, tuple[str, queue.Queue[Optional[BaseException]]]] = {}
 
     class _WaitUntilPrepared:
-        async def prepare(self):
+        async def prepare(self) -> None:
             if not _ready.is_set():
                 await ioloop.IOLoop.current().run_in_executor(None, _ready.wait)
             if _prepare_failure:
@@ -1054,17 +1100,20 @@ def show_multi(
             mapping_mode=mapping_mode,
             hub_subject=hub_subject,
         )
-        subjects_json = json.dumps({subj: f"ctm/{subj}/" for subj in all_subjects})
-        panels_json = json.dumps(panels_payload)
-        viewopts_json = json.dumps(my_viewopts)
+        subjects_json = _json_for_html_script(
+            {subj: f"ctm/{subj}/" for subj in all_subjects}
+        )
+        panels_json = _json_for_html_script(panels_payload)
+        viewopts_json = _json_for_html_script(my_viewopts)
 
     if pickerfun is None:
-        def _noop_picker(vox, vert, hemi) -> None:
+        def _noop_picker(*_args: Any) -> None:
             return None
 
         pickerfun = _noop_picker
 
     def _picker_arity() -> int:
+        assert pickerfun is not None
         try:
             sig = inspect.signature(pickerfun)
         except (TypeError, ValueError):
@@ -1090,7 +1139,7 @@ def show_multi(
         return ctm_vert
 
     class CTMHandler(_WaitUntilPrepared, web.RequestHandler):
-        def get(self, path: str):
+        def get(self, path: str) -> None:
             subj, sep, subpath = path.partition("/")
             if not sep or subj not in ctms:
                 self.set_status(404)
@@ -1114,7 +1163,7 @@ def show_multi(
                 self.write(fp.read())
 
     class SurfmapHandler(_WaitUntilPrepared, web.RequestHandler):
-        def get(self, path: str):
+        def get(self, path: str) -> None:
             subj = path.strip("/")
             if subj.endswith(".bin"):
                 subj = subj[:-4]
@@ -1122,23 +1171,25 @@ def show_multi(
                 self.set_status(404)
                 self.finish("Unknown subject surfmap")
                 return
-            self.set_header("Cache-Control", "public, max-age=86400")
+            self.set_header("Cache-Control", "no-cache, no-store, must-revalidate")
             self.set_header("Content-Type", "application/octet-stream")
             self.write(surfmaps[subj])
 
     class DataHandler(_WaitUntilPrepared, web.RequestHandler):
-        def get(self, path: str):
+        def get(self, path: str) -> None:
             path = path.strip("/")
+            frame_idx = 0
             try:
-                dataname, frame = path.split("/")
+                dataname, frame_s = path.split("/")
+                frame_idx = int(frame_s)
             except ValueError:
-                dataname, frame = path, 0
+                dataname = path
             pkg = brain_to_pkg.get(dataname)
             if pkg is None:
                 self.set_status(404)
                 self.write_error(404)
                 return
-            dataimg = pkg.get_image(dataname, int(frame))
+            dataimg = pkg.get_image(dataname, frame_idx)
             self.set_header("Cache-Control", "public, max-age=86400")
             if dataimg[1:6] == b"NUMPY":
                 self.set_header("Content-Type", "application/octet-stream")
@@ -1171,10 +1222,15 @@ def show_multi(
                 self.write(dataimg)
 
     class StimHandler(_WaitUntilPrepared, web.StaticFileHandler):
-        def initialize(self):
+        def initialize(
+            self,
+            path: str = "",
+            default_filename: Optional[str] = None,
+            allowed_symlink_directory: Optional[Union[str, list[str]]] = None,
+        ) -> None:
             super().initialize("")
 
-        async def get(self, path: str, include_body: bool = True):
+        async def get(self, path: str, include_body: bool = True) -> None:
             if path not in stims:
                 self.set_status(404)
                 self.write_error(404)
@@ -1183,7 +1239,7 @@ def show_multi(
                 await super().get(fname, include_body=include_body)
 
     class PickerHandler(_WaitUntilPrepared, web.RequestHandler):
-        def get(self):
+        def get(self) -> None:
             voxel_arg = self.get_argument("voxel", None)
             voxel: Optional[tuple[int, int, int]]
             if voxel_arg is None or voxel_arg.strip() in ("", "none", "None"):
@@ -1212,14 +1268,18 @@ def show_multi(
                 return
             hemi = self.get_argument("hemi")
             is_fs = self.get_argument("fs", "0") == "1"
-            subj: Optional[str] = (
-                panels_payload[panel_idx]["subject"]
-                if 0 <= panel_idx < len(panels_payload)
-                else None
-            )
+            subj_arg = self.get_argument("subject", None)
+            subj: Optional[str]
+            if subj_arg is not None and subj_arg in ctms:
+                subj = subj_arg
+            elif 0 <= panel_idx < len(panels_payload):
+                subj = panels_payload[panel_idx]["subject"]
+            else:
+                subj = None
             if not is_fs and subj is not None:
                 vertex = _remap_ctm_to_fs(subj, hemi, vertex)
 
+            assert pickerfun is not None
             arity = _picker_arity()
             if arity >= 5:
                 pickerfun(voxel, vertex, hemi, panel_idx, subj)
@@ -1229,12 +1289,8 @@ def show_multi(
                 pickerfun(voxel, vertex, hemi)
             self.finish({"status": "ok"})
 
-    class StaticHandler(web.StaticFileHandler):
-        def initialize(self):
-            super().initialize("")
-
     class MultiMixerHandler(_WaitUntilPrepared, web.RequestHandler):
-        def get(self):
+        def get(self) -> None:
             self.set_header("Content-Type", "text/html")
             generated = html.generate(
                 colormaps=_colormaps,
@@ -1247,29 +1303,31 @@ def show_multi(
                 ncols=ncols,
                 yoke=("true" if yoke else "false"),
                 sync_cursor=("true" if sync_cursor else "false"),
-                reference_position=json.dumps(effective_ref_pos),
+                reference_position=_json_for_html_script(effective_ref_pos),
                 viewopts=viewopts_json,
-                title=title,
+                title=html_mod.escape(str(title)),
                 **kwargs,
             )
             self.write(generated)
 
-        def post(self):
+        def post(self) -> None:
             data_url = self.get_argument("png", None)
             if data_url is None:
                 self.set_status(400)
                 self.finish("Missing 'png' payload")
                 return
-            try:
-                target_path = post_name.get_nowait()
-            except queue.Empty:
-                self.set_status(400)
-                self.finish("No pending image capture")
+            capture_id = self.get_argument("capture_id", "")
+            with captures_lock:
+                entry = pending_captures.pop(capture_id, None)
+            if entry is None:
+                self.set_status(409)
+                self.finish("Unknown or expired capture_id")
                 return
+            target_path, done_q = entry
             prefix = "data:image/png;base64,"
             if not data_url.startswith(prefix):
                 err = ValueError("Expected data:image/png;base64 payload")
-                post_done.put(err)
+                done_q.put(err)
                 self.set_status(400)
                 self.finish(str(err))
                 return
@@ -1277,10 +1335,10 @@ def show_multi(
                 raw = binascii.a2b_base64(data_url[len(prefix) :])
                 with open(target_path, "wb") as fp:
                     fp.write(raw)
-                post_done.put(None)
+                done_q.put(None)
                 self.finish({"bytes": len(raw)})
             except BaseException as exc:
-                post_done.put(exc)
+                done_q.put(exc)
                 self.set_status(500)
                 self.finish(str(exc))
 
@@ -1289,38 +1347,55 @@ def show_multi(
     class JSMultiMixer(serve.JSProxy[P]):
         """Programmatic Python RPC handle for an open multi-viewer page."""
 
+        def _ensure_loaded(self, timeout: float = 30.0) -> None:
+            if self.__dict__.get("_loaded_ok"):
+                return
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                res = self.send(
+                    method="run", params=["window.multiviewer.loaded.state", []]
+                )
+                val = res[0] if isinstance(res, list) and res else res
+                if val == "resolved":
+                    object.__setattr__(self, "_loaded_ok", True)
+                    return
+                time.sleep(0.05)
+            raise TimeoutError(
+                f"Multi-viewer did not finish loading within {timeout:.0f}s"
+            )
+
         def getImage(self, filename: str, size: tuple[int, int] = (1920, 1080)) -> str:
             """Render the full multi-viewer grid to ``filename`` as a PNG."""
+            self._ensure_loaded()
             filename = os.path.abspath(os.path.expanduser(filename))
-            post_name.put(filename)
+            capture_id = uuid.uuid4().hex
+            done_q: queue.Queue[Optional[BaseException]] = queue.Queue()
+            with captures_lock:
+                pending_captures[capture_id] = (filename, done_q)
             try:
                 proxy = serve.JSProxy(self.send, "window.multiviewer.capturePNG")
-                proxy(int(size[0]), int(size[1]), "multi.html")
-                err = post_done.get(timeout=60.0)
-            except BaseException:
-                while not post_name.empty():
-                    try:
-                        post_name.get_nowait()
-                    except queue.Empty:
-                        break
-                raise
+                proxy(int(size[0]), int(size[1]), f"multi.html?capture_id={capture_id}")
+                err = done_q.get(timeout=60.0)
+            finally:
+                with captures_lock:
+                    pending_captures.pop(capture_id, None)
             if err is not None:
                 raise err
             return filename
 
-        def setMix(self, mix: float):
+        def setMix(self, mix: float) -> Any:
             """Set surface unfold mix across all yoked panels."""
             return serve.JSProxy(self.send, "window.multiviewer.setMix")(float(mix))
 
-        def setInflateMode(self):
+        def setInflateMode(self) -> Any:
             """Unfold panels to the inflated surface state."""
             return serve.JSProxy(self.send, "window.multiviewer.setInflateMode")()
 
-        def setFlatMode(self):
+        def setFlatMode(self) -> Any:
             """Unfold panels to the 2D flatmap state."""
             return serve.JSProxy(self.send, "window.multiviewer.setFlatMode")()
 
-        def setViewPreset(self, preset: str):
+        def setViewPreset(self, preset: str) -> Any:
             """Apply a named camera preset (``dorsal``, ``ventral``, ``left``, etc.)."""
             return serve.JSProxy(self.send, "window.multiviewer.applyViewPreset")(
                 str(preset)
@@ -1332,21 +1407,22 @@ def show_multi(
             altitude: Optional[float] = None,
             radius: Optional[float] = None,
             panel_idx: int = 0,
-        ):
+        ) -> Any:
             """Set camera azimuth/altitude/radius on ``panel_idx`` (yoked if enabled)."""
             return serve.JSProxy(self.send, "window.multiviewer.setCamera")(
                 azimuth, altitude, radius, int(panel_idx)
             )
 
-        def setYoke(self, enabled: bool):
+        def setYoke(self, enabled: bool) -> Any:
             """Enable or disable camera/unfold yoking."""
             return serve.JSProxy(self.send, "window.multiviewer.setYoke")(bool(enabled))
 
-        def pickVertex(self, panel_idx: int, hemi: str, fs_vertex: int):
+        def pickVertex(self, panel_idx: int, hemi: str, fs_vertex: int) -> Any:
             """Programmatically pick a FreeSurfer vertex on panel ``panel_idx``."""
             norm_hemi = {"lh": "left", "rh": "right"}.get(hemi, hemi)
             if norm_hemi not in ("left", "right"):
                 raise ValueError(f"hemi must be 'lh'/'left' or 'rh'/'right', got {hemi!r}")
+            self._ensure_loaded()
             res = serve.JSProxy(self.send, "window.multiviewer.pickFSVertex")(
                 int(panel_idx), norm_hemi, int(fs_vertex)
             )
@@ -1361,7 +1437,7 @@ def show_multi(
     class MultiWebApp(serve.WebApp):
         disconnect_on_close = bool(autoclose)
 
-        def get_client(self):
+        def get_client(self) -> JSMultiMixer[Any]:
             self.connect.wait()
             self.connect.clear()
             client = JSMultiMixer(self.send, "window.multiviewer")
@@ -1380,7 +1456,6 @@ def show_multi(
             (r"/picker", PickerHandler),
             (r"/multi.html", MultiMixerHandler),
             (r"/", MultiMixerHandler),
-            (r"/static/(.*)", StaticHandler),
         ],
         port,
     )
@@ -1570,7 +1645,7 @@ def make_static_multi(
             with open(
                 os.path.join(outpath, "data", f"{bname}_{frame_idx}.png"), "wb"
             ) as fp:
-                fp.write(img)
+                fp.write(bytes(img))
 
     if stims:
         stim_dir = os.path.join(outpath, "stim")
@@ -1608,15 +1683,15 @@ def make_static_multi(
         default_cmap=default_cmap,
         python_interface=False,
         leapmotion=False,
-        subjects=json.dumps(subject_urls),
-        panels_json=json.dumps(panels_payload),
+        subjects=_json_for_html_script(subject_urls),
+        panels_json=_json_for_html_script(panels_payload),
         nrows=nrows,
         ncols=ncols,
         yoke=("true" if yoke else "false"),
         sync_cursor=("true" if sync_cursor else "false"),
-        reference_position=json.dumps(effective_ref_pos),
-        viewopts=json.dumps(my_viewopts),
-        title=title,
+        reference_position=_json_for_html_script(effective_ref_pos),
+        viewopts=_json_for_html_script(my_viewopts),
+        title=html_mod.escape(str(title)),
         **kwargs,
     )
 

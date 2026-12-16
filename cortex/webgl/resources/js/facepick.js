@@ -115,10 +115,13 @@ PickPosition.prototype = {
                 var inv = (new THREE.Matrix4()).getInverse(this.xfm);
                 var vox = vert.base.clone().applyMatrix4(this.xfm);
                 var voxpos = new THREE.Vector3(Math.round(vox.x), Math.round(vox.y), Math.round(vox.z));
-                if (ax.lastxfm && !isNaN(ax.lastxfm.elements[0]))
-                    ax.vox.applyMatrix(ax.lastxfm);
-                ax.vox.applyMatrix(inv);
-                ax.lastxfm = this.xfm.clone();
+                if (!ax._appliedXfm || !_xfmsMatch(ax.lastxfm, this.xfm)) {
+                    if (ax._appliedXfm && ax.lastxfm && !isNaN(ax.lastxfm.elements[0]))
+                        ax.vox.applyMatrix(ax.lastxfm);
+                    ax.vox.applyMatrix(inv);
+                    ax.lastxfm = this.xfm.clone();
+                    ax._appliedXfm = true;
+                }
                 ax.vox.position.copy(voxpos.applyMatrix4(inv).sub(vert.base));
                 ax.vox.visible = this.uniforms.surfmix.value == 0;
             } else {
@@ -208,12 +211,14 @@ PickPosition.prototype = {
         var xbuf = new Uint8Array(4);
         var ybuf = new Uint8Array(4);
         var zbuf = new Uint8Array(4);
+        var px = Math.max(0, Math.min(this.width - 1, Math.floor(x)));
+        var py = Math.max(0, Math.min(this.height - 1, this.height - 1 - Math.floor(y)));
         gl.bindFramebuffer(gl.FRAMEBUFFER, this.x.__webglFramebuffer);
-        gl.readPixels(x, this.height - y, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, xbuf);
+        gl.readPixels(px, py, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, xbuf);
         gl.bindFramebuffer(gl.FRAMEBUFFER, this.y.__webglFramebuffer);
-        gl.readPixels(x, this.height - y, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, ybuf);
+        gl.readPixels(px, py, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, ybuf);
         gl.bindFramebuffer(gl.FRAMEBUFFER, this.z.__webglFramebuffer);
-        gl.readPixels(x, this.height - y, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, zbuf);
+        gl.readPixels(px, py, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, zbuf);
         gl.bindFramebuffer(gl.FRAMEBUFFER, null);
         if (renderer)
             renderer.setRenderTarget(null);
@@ -291,6 +296,7 @@ PickPosition.prototype = {
     process_nonpick: function() {
         for (var i = 0; i < this.axes.length; i++) {
             this.markers[this.axes[i].hemi].remove(this.axes[i].group);
+            disposeMarkerEntry(this.axes[i]);
         }
         this.axes = [];
 	
@@ -374,6 +380,7 @@ PickPosition.prototype = {
                     this.axes[i].axes.material.color.setHex(0xb4b4b4);
             } else {
                 this.markers[this.axes[i].hemi].remove(this.axes[i].group);
+                disposeMarkerEntry(this.axes[i]);
                 delete this.axes[i];
             }
         }
@@ -387,9 +394,32 @@ PickPosition.prototype = {
         group.add(axes.axes);
         group.add(axes.vox);
         this.markers[hemi].add(group);
-        this.axes.push({idx:ptidx, group:group, vox:axes.vox, axes:axes.axes, hemi:hemi, lastxfm:(new THREE.Matrix4())});
+        this.axes.push({idx:ptidx, group:group, vox:axes.vox, axes:axes.axes, hemi:hemi, lastxfm:(new THREE.Matrix4()), _appliedXfm:false});
         this.apply();
     }
+}
+
+function _xfmsMatch(a, b) {
+    if (!a || !b || !a.elements || !b.elements)
+        return false;
+    for (var i = 0; i < 16; i++) {
+        if (Math.abs(a.elements[i] - b.elements[i]) > 1e-6)
+            return false;
+    }
+    return true;
+}
+
+function disposeMarkerEntry(ax) {
+    if (!ax)
+        return;
+    if (ax.axes) {
+        if (ax.axes.geometry)
+            ax.axes.geometry.dispose();
+        if (ax.axes.material)
+            ax.axes.material.dispose();
+    }
+    if (ax.vox && ax.vox.geometry)
+        ax.vox.geometry.dispose();
 }
 
 function addFlatNorm(pos, norm, flatmix) {

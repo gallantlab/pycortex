@@ -203,9 +203,10 @@ Key capabilities include:
   :func:`cortex.freesurfer.import_sphere_reg`) so cursors jump to the
   homologous location across different participants' native meshes and flatmaps.
 - **Pinned reference template**: pass ``reference="fsaverage"`` (or any subject
-  in your filestore or ``$SUBJECTS_DIR``, positioned at ``"top"``, ``"left"``,
+  imported into your pycortex filestore, positioned at ``"top"``, ``"left"``,
   or ``"grid"``) to anchor individual participant panels against a group
-  template with ROIs or sulci overlaid.
+  template with ROIs or sulci overlaid; external ``$SUBJECTS_DIR`` templates
+  can still serve automatically as the spherical registration hub.
 - **Additional shortcuts**: ``y`` toggles camera/unfold yoking, ``k`` toggles
   cross-panel cursor sync, ``p`` / ``u`` steps cortical depth,
   ``Shift + L`` / ``Shift + R`` toggles left/right hemispheres, double-clicking a

@@ -1674,6 +1674,6 @@ def show(
     return server
 
 
-show_multi = utils.DocLoader("show_multi", ".multiview", "cortex.webgl")
-make_static_multi = utils.DocLoader("make_static_multi", ".multiview", "cortex.webgl")
+show_multi: Any = utils.DocLoader("show_multi", ".multiview", "cortex.webgl")
+make_static_multi: Any = utils.DocLoader("make_static_multi", ".multiview", "cortex.webgl")
 

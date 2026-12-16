@@ -180,6 +180,7 @@ var multiview = (function (module) {
         this.isReference = !!cfg.is_reference;
 
         this.mix = 0.0;
+        this._canonicalUnfold = 0.0;
         this.thickmix = 0.5;
         this.bumpyflat = viewopts.bumpy_flatmap == "true";
         this.dataAlpha = 1.0;
@@ -319,7 +320,14 @@ var multiview = (function (module) {
             self._dragging = true;
             self.controller.setActivePanel(self.index);
         });
-        window.addEventListener("mouseup", function () {
+        window.addEventListener(
+            "mouseup",
+            function () {
+                self._dragging = false;
+            },
+            true
+        );
+        window.addEventListener("blur", function () {
             self._dragging = false;
         });
         this.interactEl.addEventListener("mousemove", function (e) {
@@ -603,6 +611,16 @@ var multiview = (function (module) {
         }
     };
 
+    PanelView.prototype.hasFlatmap = function () {
+        var surf = this.controller.surfaces[this.subject];
+        return !!(
+            surf &&
+            surf.flatlims !== undefined &&
+            surf.names &&
+            surf.names.length > 1
+        );
+    };
+
     PanelView.prototype.getInflateMix = function () {
         var surf = this.controller.surfaces[this.subject];
         if (!surf || !surf.names || surf.names.length <= 1) return 0;
@@ -611,6 +629,35 @@ var multiview = (function (module) {
             idx = surf.names.length > 2 ? 1 : 0;
         }
         return clamp(idx / (surf.names.length - 1), 0, 1);
+    };
+
+    PanelView.prototype._mixToCanonical = function (mix) {
+        mix = clamp(mix, 0, 1);
+        var infMix = this.getInflateMix();
+        if (this.hasFlatmap()) {
+            if (mix <= infMix) {
+                return infMix > 0 ? mix / infMix : 0;
+            }
+            var span = 1 - infMix;
+            return span > 0 ? 1 + (mix - infMix) / span : 1;
+        }
+        return infMix > 0 ? clamp(mix / infMix, 0, 1) : 0;
+    };
+
+    PanelView.prototype._canonicalToMix = function (u) {
+        u = clamp(u, 0, 2);
+        var infMix = this.getInflateMix();
+        if (this.hasFlatmap()) {
+            if (u <= 1) {
+                return u * infMix;
+            }
+            return infMix + (u - 1) * (1 - infMix);
+        }
+        return u <= 1 ? u * infMix : infMix;
+    };
+
+    PanelView.prototype.getCanonicalUnfold = function () {
+        return this._canonicalUnfold;
     };
 
     PanelView.prototype.getBaseFramingForMix = function (mix) {
@@ -635,9 +682,10 @@ var multiview = (function (module) {
         };
     };
 
-    PanelView.prototype.setMix = function (mix) {
+    PanelView.prototype._applyMix = function (mix, canonicalU) {
         var oldBase = this.getBaseFramingForMix(this.mix);
         this.mix = clamp(mix, 0, 1);
+        this._canonicalUnfold = clamp(canonicalU, 0, 2);
         var surf = this.controller.surfaces[this.subject];
         var clipped = 0;
         if (surf && surf.flatlims !== undefined && surf.names) {
@@ -668,6 +716,16 @@ var multiview = (function (module) {
             this.controller.yokeController._broadcast(this.index);
         }
         this.schedule();
+    };
+
+    PanelView.prototype.setMix = function (mix) {
+        mix = clamp(mix, 0, 1);
+        this._applyMix(mix, this._mixToCanonical(mix));
+    };
+
+    PanelView.prototype.setCanonicalUnfold = function (u) {
+        u = clamp(u, 0, 2);
+        this._applyMix(this._canonicalToMix(u), u);
     };
 
     PanelView.prototype.resetCamera = function (azimuth, altitude, mix) {
@@ -867,94 +925,140 @@ var multiview = (function (module) {
         var directControlsMix =
             src._lastClippedSet !== undefined &&
             Math.abs(src.controls.mix - src._lastClippedSet) > 1e-6;
-        var srcMix = directControlsMix ? src.controls.mix : src.mix;
-        if (directControlsMix) {
-            src.mix = srcMix;
+        if (directControlsMix && (!src.hasFlatmap || src.hasFlatmap())) {
+            var dMix = clamp(src.controls.mix, 0, 1);
+            src._canonicalUnfold = 1.0 + dMix;
+            src.mix = src._canonicalToMix ? src._canonicalToMix(src._canonicalUnfold) : dMix;
+            src._lastClippedSet = dMix;
         }
-        var srcBase = src.getBaseFramingForMix
-            ? src.getBaseFramingForMix(srcMix)
-            : { target: [0, 0, 0], radius: 400 };
-        var srcBaseRad = Math.max(1, srcBase.radius || 400);
-        var srcTarget = src.controls.target.toArray();
-        var zoomRatio = src.controls.radius / srcBaseRad;
+        var srcU = src.getCanonicalUnfold ? src.getCanonicalUnfold() : 2.0 * src.mix;
+        var srcHasFlat = src.hasFlatmap ? src.hasFlatmap() : false;
 
-        var foldedSrcBase = src.getBaseFramingForMix
+        var srcCurBase = src.getBaseFramingForMix
+            ? src.getBaseFramingForMix(src.mix)
+            : { target: [0, 0, 0], radius: 400 };
+        var srcCurBaseRad = Math.max(1, srcCurBase.radius || 400);
+        var zoomRatio = src.controls.radius / srcCurBaseRad;
+
+        var srcFoldedBase = src.getBaseFramingForMix
             ? src.getBaseFramingForMix(0)
-            : srcBase;
-        var foldedSrcBaseRad = Math.max(1, foldedSrcBase.radius || 400);
-        var foldedSrcTarget = src.controls._foldedtarget
+            : srcCurBase;
+        var srcFoldedRad = Math.max(1, srcFoldedBase.radius || 400);
+        var srcFoldedTarget = src.controls._foldedtarget
             ? src.controls._foldedtarget.toArray()
-            : srcTarget;
-        var foldedSrcAz =
+            : src.controls.target.toArray();
+        var srcFoldedAz =
             src.controls._foldedazimuth !== undefined
                 ? src.controls._foldedazimuth
                 : src.controls.azimuth;
-        var foldedSrcAlt =
+        var srcFoldedAlt =
             src.controls._foldedaltitude !== undefined
                 ? src.controls._foldedaltitude
                 : src.controls.altitude;
+
+        var srcFlatBase = src.getBaseFramingForMix
+            ? src.getBaseFramingForMix(1)
+            : srcCurBase;
+        var srcFlatRad = Math.max(1, srcFlatBase.radius || 400);
+        var srcFlatTarget = src.controls._flattarget
+            ? src.controls._flattarget.toArray()
+            : src.controls.target.toArray();
+        var srcFlatAz =
+            src.controls._flatazimuth !== undefined
+                ? src.controls._flatazimuth
+                : 180;
+        var srcFlatAlt =
+            src.controls._flataltitude !== undefined
+                ? src.controls._flataltitude
+                : 0.1;
+
+        function mapTarget(tgt, sBase, dBase, sRad, dRad) {
+            var same =
+                Math.abs(dRad - sRad) < 1e-4 &&
+                Math.abs(dBase.target[0] - sBase.target[0]) < 1e-4 &&
+                Math.abs(dBase.target[1] - sBase.target[1]) < 1e-4 &&
+                Math.abs(dBase.target[2] - sBase.target[2]) < 1e-4;
+            if (same) return tgt.slice();
+            var sc = dRad / sRad;
+            return [
+                (tgt[0] - sBase.target[0]) * sc + dBase.target[0],
+                (tgt[1] - sBase.target[1]) * sc + dBase.target[1],
+                (tgt[2] - sBase.target[2]) * sc + dBase.target[2],
+            ];
+        }
 
         this._propagating = true;
         try {
             for (var i = 0; i < this.viewers.length; i++) {
                 if (i === sourceIdx) continue;
                 var dst = this.viewers[i];
-                var dstSurf =
-                    dst.controller && dst.controller.surfaces
-                        ? dst.controller.surfaces[dst.subject]
-                        : null;
-                var dstHasFlat = !!(dstSurf && dstSurf.flatlims !== undefined);
+                var dstHasFlat = dst.hasFlatmap ? dst.hasFlatmap() : false;
                 if (directControlsMix && dstHasFlat) {
-                    dst.mix = srcMix;
-                    dst._lastClippedSet = srcMix;
-                    dst.controls.setMix(srcMix);
+                    var targetCtrlMix = clamp(src.controls.mix, 0, 1);
+                    dst._canonicalUnfold = 1.0 + targetCtrlMix;
+                    dst.mix = dst._canonicalToMix
+                        ? dst._canonicalToMix(dst._canonicalUnfold)
+                        : targetCtrlMix;
+                    dst._lastClippedSet = targetCtrlMix;
+                    dst.controls.setMix(targetCtrlMix);
+                } else if (typeof dst.setCanonicalUnfold === "function") {
+                    dst.setCanonicalUnfold(srcU);
                 } else if (typeof dst.setMix === "function") {
-                    dst.setMix(srcMix);
+                    dst.setMix(src.mix);
                 } else if (typeof dst.controls.setMix === "function") {
-                    dst.controls.setMix(srcMix);
+                    dst.controls.setMix(src.mix);
                 }
                 dst.thickmix = src.thickmix;
                 dst.bumpyflat = src.bumpyflat;
                 dst.leftvis = src.leftvis;
                 dst.rightvis = src.rightvis;
 
-                var useFoldedPose = src.controls.mix > 0 && dst.controls.mix === 0;
-                if (useFoldedPose) {
-                    dst.controls.setAzimuth(foldedSrcAz);
-                    dst.controls.setAltitude(foldedSrcAlt);
-                } else {
-                    dst.controls.setAzimuth(src.controls.azimuth);
-                    dst.controls.setAltitude(src.controls.altitude);
+                var dstFoldedBase = dst.getBaseFramingForMix
+                    ? dst.getBaseFramingForMix(0)
+                    : { target: [0, 0, 0], radius: 400 };
+                var dstFoldedRad = Math.max(1, dstFoldedBase.radius || 400);
+                dst.controls._foldedazimuth = srcFoldedAz;
+                dst.controls._foldedaltitude = srcFoldedAlt;
+                dst.controls.setFoldedTarget(
+                    mapTarget(
+                        srcFoldedTarget,
+                        srcFoldedBase,
+                        dstFoldedBase,
+                        srcFoldedRad,
+                        dstFoldedRad
+                    )
+                );
+
+                if (srcHasFlat && dstHasFlat) {
+                    var dstFlatBase = dst.getBaseFramingForMix
+                        ? dst.getBaseFramingForMix(1)
+                        : dstFoldedBase;
+                    var dstFlatRad = Math.max(1, dstFlatBase.radius || 400);
+                    dst.controls._flatazimuth = srcFlatAz;
+                    dst.controls._flataltitude = srcFlatAlt;
+                    dst.controls.setFlatTarget(
+                        mapTarget(
+                            srcFlatTarget,
+                            srcFlatBase,
+                            dstFlatBase,
+                            srcFlatRad,
+                            dstFlatRad
+                        )
+                    );
                 }
 
-                var effSrcBase = useFoldedPose ? foldedSrcBase : srcBase;
-                var effSrcBaseRad = useFoldedPose ? foldedSrcBaseRad : srcBaseRad;
-                var effSrcTarget = useFoldedPose ? foldedSrcTarget : srcTarget;
-                var dstMixForFraming = useFoldedPose ? 0 : srcMix;
-                var dstBase = dst.getBaseFramingForMix
-                    ? dst.getBaseFramingForMix(dstMixForFraming)
-                    : { target: [0, 0, 0], radius: 400 };
-                var dstBaseRad = Math.max(1, dstBase.radius || 400);
-                var sameFraming =
-                    Math.abs(dstBaseRad - effSrcBaseRad) < 1e-4 &&
-                    Math.abs(dstBase.target[0] - effSrcBase.target[0]) < 1e-4 &&
-                    Math.abs(dstBase.target[1] - effSrcBase.target[1]) < 1e-4 &&
-                    Math.abs(dstBase.target[2] - effSrcBase.target[2]) < 1e-4;
+                // Re-blend live azimuth/altitude/target cleanly without overwriting _folded*.
+                dst.controls.setMix(dst.controls.mix);
 
-                if (sameFraming && !useFoldedPose) {
+                var dstCurBase = dst.getBaseFramingForMix
+                    ? dst.getBaseFramingForMix(dst.mix)
+                    : dstFoldedBase;
+                var dstCurBaseRad = Math.max(1, dstCurBase.radius || 400);
+                var sameCurFraming = Math.abs(dstCurBaseRad - srcCurBaseRad) < 1e-4;
+                if (sameCurFraming && dst.controls.mix === src.controls.mix) {
                     dst.controls.setRadius(src.controls.radius);
-                    dst.controls.setTarget(effSrcTarget);
                 } else {
-                    var ratioScale = dstBaseRad / effSrcBaseRad;
-                    dst.controls.setRadius(zoomRatio * dstBaseRad);
-                    dst.controls.setTarget([
-                        (effSrcTarget[0] - effSrcBase.target[0]) * ratioScale +
-                            dstBase.target[0],
-                        (effSrcTarget[1] - effSrcBase.target[1]) * ratioScale +
-                            dstBase.target[1],
-                        (effSrcTarget[2] - effSrcBase.target[2]) * ratioScale +
-                            dstBase.target[2],
-                    ]);
+                    dst.controls.setRadius(zoomRatio * dstCurBaseRad);
                 }
                 dst.schedule();
             }
@@ -1491,7 +1595,14 @@ var multiview = (function (module) {
             self._resizeCanvas();
             self.schedule();
         });
-        window.addEventListener("mouseup", function () {
+        window.addEventListener(
+            "mouseup",
+            function () {
+                dragging = false;
+            },
+            true
+        );
+        window.addEventListener("blur", function () {
             dragging = false;
         });
     };
@@ -1704,39 +1815,69 @@ var multiview = (function (module) {
         this._syncToolbarUI();
     };
 
+    MultiViewer.prototype._anyFlatmap = function () {
+        for (var i = 0; i < this.panels.length; i++) {
+            if (this.panels[i].hasFlatmap && this.panels[i].hasFlatmap()) return true;
+        }
+        return false;
+    };
+
     MultiViewer.prototype.setInflateMode = function () {
         if (this.yokeEnabled) {
             if (this.yokeController) this.yokeController._propagating = true;
             try {
                 for (var i = 0; i < this.panels.length; i++) {
-                    this.panels[i].setMix(this.panels[i].getInflateMix());
+                    this.panels[i].setCanonicalUnfold(1.0);
                 }
             } finally {
                 if (this.yokeController) this.yokeController._propagating = false;
             }
         } else if (this.panels[this.activePanelIdx]) {
-            var p = this.panels[this.activePanelIdx];
-            p.setMix(p.getInflateMix());
+            this.panels[this.activePanelIdx].setCanonicalUnfold(1.0);
         }
         var cur = this.panels[this.activePanelIdx];
         if (cur && this.mixSlider) {
-            this.mixSlider.value = String(cur.mix);
+            this.mixSlider.value = String(this._anyFlatmap() ? 0.5 : 1.0);
         }
         this.schedule();
     };
 
     MultiViewer.prototype.setFlatMode = function () {
-        this.setMix(1.0);
+        if (this.yokeEnabled) {
+            if (this.yokeController) this.yokeController._propagating = true;
+            try {
+                for (var i = 0; i < this.panels.length; i++) {
+                    this.panels[i].setCanonicalUnfold(2.0);
+                }
+            } finally {
+                if (this.yokeController) this.yokeController._propagating = false;
+            }
+        } else if (this.panels[this.activePanelIdx]) {
+            this.panels[this.activePanelIdx].setCanonicalUnfold(2.0);
+        }
+        if (this.mixSlider) {
+            this.mixSlider.value = "1";
+        }
+        this.schedule();
     };
 
     MultiViewer.prototype.setMix = function (mix) {
         mix = clamp(mix, 0, 1);
         this.mixSlider.value = String(mix);
+        var anyFlat = this._anyFlatmap();
         if (this.yokeEnabled) {
+            var u = anyFlat ? 2.0 * mix : mix;
             if (this.yokeController) this.yokeController._propagating = true;
             try {
                 for (var i = 0; i < this.panels.length; i++) {
-                    this.panels[i].setMix(mix);
+                    if (!anyFlat || !this.panels[i].hasFlatmap || this.panels[i].hasFlatmap()) {
+                        this.panels[i].setMix(mix);
+                        if (this.panels[i].hasFlatmap && !this.panels[i].hasFlatmap()) {
+                            this.panels[i].setCanonicalUnfold(u);
+                        }
+                    } else {
+                        this.panels[i].setCanonicalUnfold(u);
+                    }
                 }
             } finally {
                 if (this.yokeController) this.yokeController._propagating = false;
@@ -1919,33 +2060,33 @@ var multiview = (function (module) {
     MultiViewer.prototype._syncSurfaceMarker = function (surf, panel) {
         if (!surf.picker) return;
         if (!panel.marker) {
-            if (surf.picker.axes.length > 0) {
-                surf.picker.process_nonpick();
+            for (var hi = 0; hi < surf.picker.axes.length; hi++) {
+                surf.picker.axes[hi].group.visible = false;
             }
             return;
         }
         var m = panel.marker;
         var color = m.isSource ? 0x22d3ee : 0xffffff;
-        var dvUuid = panel.active ? panel.active.uuid : null;
         var ax = surf.picker.axes.length === 1 ? surf.picker.axes[0] : null;
-        if (ax && ax.hemi === m.hemi && ax.idx === m.ptidx && ax._dvUuid === dvUuid) {
-            ax.axes.material.color.setHex(color);
-            surf.picker.setMix({
-                mix: panel.mix,
-                flat: surf._flat,
-                thickmix: panel.thickmix,
-            });
-        } else {
+        if (!ax) {
             surf.picker.addMarker(m.hemi, m.ptidx, false, color);
-            if (surf.picker.axes.length === 1) {
-                surf.picker.axes[0]._dvUuid = dvUuid;
+            ax = surf.picker.axes[0];
+        } else {
+            ax.group.visible = true;
+            if (ax.hemi !== m.hemi) {
+                surf.picker.markers[ax.hemi].remove(ax.group);
+                surf.picker.markers[m.hemi].add(ax.group);
+                ax.hemi = m.hemi;
             }
-            surf.picker.setMix({
-                mix: panel.mix,
-                flat: surf._flat,
-                thickmix: panel.thickmix,
-            });
+            ax.idx = m.ptidx;
+            ax.axes.material.color.setHex(color);
         }
+        surf.picker.apply(panel.active);
+        surf.picker.setMix({
+            mix: panel.mix,
+            flat: surf._flat,
+            thickmix: panel.thickmix,
+        });
     };
 
     MultiViewer.prototype.applyPanelToSurface = function (panel, viewW, viewH) {
@@ -2220,7 +2361,9 @@ var multiview = (function (module) {
                     "&hemi=" +
                     encodeURIComponent(hemi) +
                     "&panel=" +
-                    sourceIdx
+                    sourceIdx +
+                    "&subject=" +
+                    encodeURIComponent(srcPanel.subject)
             );
         }
         this.schedule();
@@ -2241,8 +2384,11 @@ var multiview = (function (module) {
             return;
         }
         var r = srcPanel.el.getBoundingClientRect();
+        var ir = srcPanel.interactEl.getBoundingClientRect();
         var w = Math.max(2, Math.floor(r.width));
         var h = Math.max(2, Math.floor(r.height));
+        var px = Math.max(0, Math.min(w - 1, Math.floor(panelX + (ir.left - r.left))));
+        var py = Math.max(0, Math.min(h - 1, Math.floor(panelY + (ir.top - r.top))));
         this._prepareSceneCamera(scene, w / h, srcPanel);
         this.applyPanelToSurface(srcPanel, w, h);
         surf.picker.ensureSize(w, h);
@@ -2253,8 +2399,8 @@ var multiview = (function (module) {
         var res = surf.picker.pick(
             this.renderer,
             this.camera,
-            Math.floor(panelX),
-            Math.floor(panelY),
+            px,
+            py,
             false
         );
         if (surf.svg) {
@@ -2274,7 +2420,11 @@ var multiview = (function (module) {
             return;
         }
 
-        this.propagatePick(sourceIdx, res.hemi, res.vertex, res.voxel);
+        var voxel =
+            srcPanel.active && !srcPanel.active.vertex && srcPanel.active.xfm
+                ? res.voxel
+                : null;
+        this.propagatePick(sourceIdx, res.hemi, res.vertex, voxel);
     };
 
     MultiViewer.prototype.handlePanelHover = function (sourceIdx, panelX, panelY) {
@@ -2291,8 +2441,11 @@ var multiview = (function (module) {
             return;
         }
         var r = panel.el.getBoundingClientRect();
+        var ir = panel.interactEl.getBoundingClientRect();
         var w = Math.max(2, Math.floor(r.width));
         var h = Math.max(2, Math.floor(r.height));
+        var px = Math.max(0, Math.min(w - 1, Math.floor(panelX + (ir.left - r.left))));
+        var py = Math.max(0, Math.min(h - 1, Math.floor(panelY + (ir.top - r.top))));
         this._prepareSceneCamera(scene, w / h, panel);
         this.applyPanelToSurface(panel, w, h);
         surf.picker.ensureSize(w, h);
@@ -2303,8 +2456,8 @@ var multiview = (function (module) {
         var coords = surf.picker.get_vertex_index(
             this.renderer,
             this.camera,
-            Math.floor(panelX),
-            Math.floor(panelY)
+            px,
+            py
         );
         if (surf.svg) {
             surf.svg.labels.left.visible = true;
@@ -2321,7 +2474,11 @@ var multiview = (function (module) {
             panel.hoverEl.style.display = "none";
             return;
         }
-        var txt = panel._formatReadout(coords.hemi, coords.vertex, ptidx, coords.voxel);
+        var hoverVoxel =
+            panel.active && !panel.active.vertex && panel.active.xfm
+                ? coords.voxel
+                : null;
+        var txt = panel._formatReadout(coords.hemi, coords.vertex, ptidx, hoverVoxel);
         panel.hoverEl.textContent = txt;
         panel.hoverEl.style.display = "block";
     };
@@ -2333,14 +2490,12 @@ var multiview = (function (module) {
         else if (hemi === "rh") hemi = "right";
         if (hemi !== "left" && hemi !== "right") return null;
         var map = this.surfmaps[panel.subject];
-        var ctmIdx = fsVertex;
-        if (map) {
-            var inv = buildFS2CTMLookup(map, hemi);
-            if (!inv || fsVertex < 0 || fsVertex >= inv.length || inv[fsVertex] < 0) {
-                return null;
-            }
-            ctmIdx = inv[fsVertex];
+        if (!map) return null;
+        var inv = buildFS2CTMLookup(map, hemi);
+        if (!inv || fsVertex < 0 || fsVertex >= inv.length || inv[fsVertex] < 0) {
+            return null;
         }
+        var ctmIdx = inv[fsVertex];
         var voxel = this._voxelForCTMVertex(panel, hemi, ctmIdx);
         this.propagatePick(panelIdx, hemi, ctmIdx, voxel);
         return { panel: panelIdx, hemi: hemi, ctmIdx: ctmIdx, fsVertex: fsVertex };

@@ -162,9 +162,6 @@ NParray.fromURL = function(url, callback) {
             for (var f = 0; f < nFrames; f++) {
                 array.update(payload);
             }
-            if (array.loaded.state() !== "resolved") {
-                array.loaded.resolve();
-            }
             hideload();
         } else {
             hideload();

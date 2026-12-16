@@ -101,7 +101,7 @@ var mriview = (function(module) {
                 contrast:    { type:'f', value:parseFloat(viewopts.contrast)},
                 extratex:   { type:'t', value:null},
                 voxlineColor: { type:'c', value:new THREE.Color(viewopts.voxline_color || '#ffffff')},
-                voxlineWidth: { type:'f', value:parseFloat(viewopts.voxline_width) || 0.01},
+                voxlineWidth: { type:'f', value:isNaN(parseFloat(viewopts.voxline_width)) ? 0.01 : parseFloat(viewopts.voxline_width)},
 
                 // screen:     { type:'t', value:this.volumebuf},
                 // screen_size:{ type:'v2', value:new THREE.Vector2(100, 100)},

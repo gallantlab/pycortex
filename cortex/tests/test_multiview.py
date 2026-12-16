@@ -150,14 +150,22 @@ def temp_db(tmp_path, monkeypatch):
     orig_filestore = db_obj.filestore
     orig_default = cortex.database.default_filestore
     orig_memo = getattr(db_obj, "_memocache", None)
+    had_cache_opt = cortex.options.config.has_option("basic", "cache")
+    orig_cache_opt = (
+        cortex.options.config.get("basic", "cache") if had_cache_opt else None
+    )
 
     monkeypatch.setattr(cortex.database, "default_filestore", str(db_root))
+    if had_cache_opt:
+        cortex.options.config.remove_option("basic", "cache")
     db_obj.filestore = str(db_root)
     db_obj._subjects = None
     db_obj._memocache = {}
     try:
         yield db_root, db_obj
     finally:
+        if had_cache_opt and orig_cache_opt is not None:
+            cortex.options.config.set("basic", "cache", orig_cache_opt)
         db_obj.filestore = orig_filestore
         db_obj._subjects = None
         db_obj._memocache = orig_memo if orig_memo is not None else {}
@@ -335,6 +343,49 @@ def test_build_surfmaps_ffa_correspondence(temp_db):
     assert int(maps["SubB"]["ctm2fs"][0][ctm_b_lh]) == info_b["ffa_lh"]
 
 
+def test_reversed_surf2surf_cache_lookup_and_missing_reference(temp_db):
+    """Reversed hub->subject surf2surf cache is found under hub, and missing ref raises ValueError."""
+    from scipy.sparse import csr_matrix
+    from cortex import utils as cx_utils
+    from cortex.webgl.multiview import _reference_dataset_from_subject
+
+    with pytest.raises(ValueError, match="import_subj"):
+        _reference_dataset_from_subject("MissingRefSubject")
+
+    db_root, new_db = temp_db
+    ffa_dir = np.array([0.2, -0.7, 0.65], dtype=np.float32)
+    info_hub = _create_synthetic_subject(str(db_root), "HubS2S", 90, 95, ffa_dir, permute_seed=2)
+    info_sub = _create_synthetic_subject(str(db_root), "SubS2S", 90, 95, ffa_dir, permute_seed=2)
+    # Remove SubS2S sphere_reg.npz so build_surfmaps must use cached surf2surf.
+    (db_root / "SubS2S" / "surface-info" / "sphere_reg.npz").unlink()
+    new_db.reload_subjects()
+
+    # Save reversed surf2surf matrix under HubS2S's cache directory (as Database.get_mri_surf2surf_matrix does).
+    s2s_path = new_db.get_paths("HubS2S")["surf2surf"].format(
+        source="HubS2S", target="SubS2S", surface_type="inflated"
+    )
+    os.makedirs(os.path.dirname(s2s_path), exist_ok=True)
+    cx_utils.save_sparse_array(
+        s2s_path,
+        csr_matrix(np.eye(info_hub["n_lh"], dtype=np.float32)),
+        "lh",
+    )
+    cx_utils.save_sparse_array(
+        s2s_path,
+        csr_matrix(np.eye(info_hub["n_rh"], dtype=np.float32)),
+        "rh",
+    )
+
+    ctms = {
+        subj: utils.get_ctmpack(subj, ("inflated",), method="mg2", level=9)
+        for subj in ("HubS2S", "SubS2S")
+    }
+    blobs, mode, hub = build_surfmaps(["HubS2S", "SubS2S"], ctms, preferred_hub="HubS2S")
+    assert hub == "HubS2S"
+    assert mode == "freesurfer"
+    assert _unpack_surfmap(blobs["SubS2S"])["has_hub"] is True
+
+
 def test_pack_surfmap_bin_without_hub():
     c2f_l = np.array([2, 0, 1], dtype=np.uint32)
     c2f_r = np.array([1, 0], dtype=np.uint32)
@@ -427,9 +478,21 @@ def test_dataset_input_types_empty_and_anonymize(tmp_path):
     assert "flat" not in ctm_meta.get("names", [])
 
     out_anon = tmp_path / "static_anon"
-    make_static_multi(str(out_anon), ds, types=(), anonymize=True)
+    xss_label = "S1 Contrast</script><script>window.__xss=1</script>"
+    make_static_multi(
+        str(out_anon),
+        {xss_label: v1, SUBJ: v2},
+        reference=SUBJ,
+        reference_label=f"{SUBJ} Template",
+        types=(),
+        anonymize=True,
+    )
     anon_html = (out_anon / "index.html").read_text()
     assert '"S1"' not in anon_html
+    assert "S1 Contrast" not in anon_html
+    assert "S1 Template" not in anon_html
+    assert "</script><script>" not in anon_html
+    assert "\\u003c/script\\u003e\\u003cscript\\u003e" in anon_html
     assert '"S0"' in anon_html
     assert (out_anon / "surfmap" / "S0.bin").is_file()
     assert not (out_anon / "surfmap" / "S1.bin").exists()
@@ -487,7 +550,11 @@ class _MultiViewerHandle:
             )
             self._page.wait_for_timeout(500)
 
-        self._exec.submit(_start).result()
+        try:
+            self._exec.submit(_start).result()
+        except BaseException:
+            self.__exit__(None, None, None)
+            raise
         return self
 
     def evaluate(self, expr: str):
@@ -513,9 +580,11 @@ class _MultiViewerHandle:
     def __exit__(self, *exc):
         def _stop():
             try:
-                self._browser.close()
+                if hasattr(self, "_browser") and self._browser is not None:
+                    self._browser.close()
             finally:
-                self._pw.stop()
+                if hasattr(self, "_pw") and self._pw is not None:
+                    self._pw.stop()
 
         try:
             self._exec.submit(_stop).result()
@@ -606,7 +675,7 @@ def test_show_multi_yoke_lockstep_and_independent():
                 const infMix0 = window.viewers[0].mix;
                 const infMix1 = window.viewers[1].mix;
                 window.viewers[0].setMix(1.0);
-                return {
+                const flatState = {
                     azRot0: azAfterRotate0,
                     azRot1: azAfterRotate1,
                     infMix0: infMix0,
@@ -616,6 +685,14 @@ def test_show_multi_yoke_lockstep_and_independent():
                     ctrlMix0: window.viewers[0].controls.mix,
                     ctrlMix1: window.viewers[1].controls.mix,
                 };
+                // Partial unfold zoom/pan must preserve each panel's folded azimuth/altitude.
+                window.viewers[0].setMix(0.9);
+                window.viewers[0].controls.setRadius(250);
+                window.viewers[0].controls.dispatchEvent({type:'change'});
+                window.viewers[0].setMix(0.0);
+                flatState.refoldedAz1 = window.viewers[1].controls.azimuth;
+                flatState.refoldedAlt1 = window.viewers[1].controls.altitude;
+                return flatState;
             }"""
         )
         assert res["azRot0"] == pytest.approx(215.0)
@@ -626,6 +703,8 @@ def test_show_multi_yoke_lockstep_and_independent():
         assert res["flatMix1"] == pytest.approx(1.0)
         assert res["ctrlMix0"] == pytest.approx(1.0)
         assert res["ctrlMix1"] == pytest.approx(1.0)
+        assert res["refoldedAz1"] == pytest.approx(215.0)
+        assert res["refoldedAlt1"] == pytest.approx(75.0)
         h.assert_clean()
 
     with _MultiViewerHandle([v1, v2], layout=(1, 2), yoke=False) as h:
@@ -878,11 +957,22 @@ def test_show_multi_missing_flatmap_yoked_with_flatmap(temp_db):
                 const pSub = window.viewers[1];
                 pRef.controls.setAzimuth(120);
                 pRef.controls.setAltitude(60);
+                // Canonical inflate: pRef (no flatmap) goes to mix=1 (inflated), pSub goes to mix=0.5.
+                window.multiviewer.setInflateMode();
+                // Rotating pRef must keep pSub at inflated (0.5), NOT jump pSub to flat (1.0).
+                pRef.controls.dispatchEvent({type: 'change'});
+                const subMixAfterRefRotate = pSub.mix;
+                // Rotating pSub must keep pRef at inflated (1.0), NOT pull pRef back to 0.5.
+                pSub.controls.dispatchEvent({type: 'change'});
+                const refMixAfterSubRotate = pRef.mix;
+
                 window.multiviewer.setFlatMode();
                 // Trigger a drag/pan-style change from the flatmap panel back to pRef.
                 pSub.controls.dispatchEvent({type: 'change'});
                 window.multiviewer.draw();
                 return {
+                    subMixAfterRefRotate: subMixAfterRefRotate,
+                    refMixAfterSubRotate: refMixAfterSubRotate,
                     refCtrlMix: pRef.controls.mix,
                     subCtrlMix: pSub.controls.mix,
                     refAz: pRef.controls.azimuth,
@@ -892,6 +982,8 @@ def test_show_multi_missing_flatmap_yoked_with_flatmap(temp_db):
                 };
             }"""
         )
+        assert state["subMixAfterRefRotate"] == pytest.approx(0.5)
+        assert state["refMixAfterSubRotate"] == pytest.approx(1.0)
         assert state["refCtrlMix"] == pytest.approx(0.0)
         assert state["subCtrlMix"] == pytest.approx(1.0)
         assert state["refRadFinite"] is True
@@ -969,26 +1061,49 @@ def test_show_multi_jsmixer_rpc_and_mouse_pickerfun(tmp_path):
             assert cap_img.size == (480, 320)
             _assert_img_not_blank(cap_img.convert("RGB"))
 
-        # Real mouse click in panel 0 center triggers handlePanelPick -> /picker?fs=1.
-        def _click_center():
+        # Real mouse click in panel 0 center triggers handlePanelPick -> /picker?fs=1,
+        # and hover still works afterwards (capture-phase mouseup clears _dragging).
+        def _click_and_hover():
             page = page_holder["page"]
             box = page.locator(".mv-panel[data-panel-index='0']").bounding_box()
             assert box is not None
-            page.mouse.click(box["x"] + box["width"] * 0.5, box["y"] + box["height"] * 0.5)
+            cx = box["x"] + box["width"] * 0.5
+            cy = box["y"] + box["height"] * 0.5
+            page.mouse.click(cx, cy)
             page.wait_for_timeout(400)
+            page.mouse.move(cx + 2.0, cy + 2.0)
+            page.wait_for_timeout(150)
+            return page.evaluate("() => window.viewers[0].hoverEl.style.display")
 
-        pw_exec.submit(_click_center).result()
+        hover_display = pw_exec.submit(_click_and_hover).result()
         deadline = time.time() + 5.0
         while len(picked) < 2 and time.time() < deadline:
             time.sleep(0.05)
 
-        assert len(picked) >= 1
+        assert len(picked) >= 2
         voxel0, vert0, hemi0, panel0, subj0 = picked[0]
         assert voxel0 is None
         assert vert0 == 100
         assert hemi0 == "left"
         assert panel0 == 0
         assert subj0 == SUBJ
+
+        voxel1, vert1, hemi1, panel1, subj1 = picked[1]
+        assert voxel1 is None
+        assert 0 <= vert1 < 304380
+        assert hemi1 in ("left", "right")
+        assert panel1 == 0
+        assert subj1 == SUBJ
+        assert hover_display == "block"
+
+        # /static/ must not be exposed by MultiWebApp.
+        import urllib.error
+        import urllib.request
+
+        with pytest.raises(urllib.error.HTTPError) as exc_info:
+            urllib.request.urlopen(f"http://localhost:{server.port}/static/pyproject.toml")
+        assert exc_info.value.code == 404
+
         assert bad_statuses == [], f"Unexpected HTTP >= 400 responses: {bad_statuses}"
         assert pageerrors == []
         assert filter_webgl_failures(console_errors) == []
@@ -1015,8 +1130,8 @@ def test_make_static_multi_http_server_renders(tmp_path):
     from concurrent.futures import ThreadPoolExecutor
     from playwright.sync_api import sync_playwright
 
-    v1 = cortex.Vertex(np.random.randn(304380).astype(np.float32), SUBJ)
-    v2 = cortex.Volume(np.random.randn(*VOLSHAPE).astype(np.float32), SUBJ, XFMNAME)
+    v1 = cortex.Vertex(np.ones(304380, dtype=np.float32), SUBJ, cmap="Reds", vmin=0, vmax=1)
+    v2 = cortex.Volume(np.ones(VOLSHAPE, dtype=np.float32), SUBJ, XFMNAME, cmap="Blues", vmin=0, vmax=1)
     static_dir = tmp_path / "static_http"
     make_static_multi(str(static_dir), [v1, v2], layout=(1, 2), html_embed=True)
 
@@ -1064,6 +1179,14 @@ def test_make_static_multi_http_server_renders(tmp_path):
         raw = base64.b64decode(data_url.split(",", 1)[1])
         img = Image.open(io.BytesIO(raw)).convert("RGB")
         _assert_img_not_blank(img)
+        w_px, h_px = img.size
+        left_crop = np.asarray(img.crop((20, 40, w_px // 2 - 20, h_px - 30))).astype(np.float32)
+        right_crop = np.asarray(img.crop((w_px // 2 + 20, 40, w_px - 20, h_px - 30))).astype(np.float32)
+        left_rb = float((left_crop[:, :, 0] - left_crop[:, :, 2]).mean())
+        right_rb = float((right_crop[:, :, 0] - right_crop[:, :, 2]).mean())
+        assert left_rb > 5.0 and right_rb < -5.0, (
+            f"Expected Vertex Reds on left and Volume Blues on right over HTTP 200, got {(left_rb, right_rb)}"
+        )
         assert pageerrors == []
         assert console_errors == []
     finally:

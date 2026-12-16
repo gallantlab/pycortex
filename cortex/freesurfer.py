@@ -1224,8 +1224,8 @@ def read_subject_sphere_reg(
 
             lh_file = hcp.ensure_sphere_files(space_map[cx_subject], "L", download=False)
             rh_file = hcp.ensure_sphere_files(space_map[cx_subject], "R", download=False)
-            lh_gii = nibabel.load(str(lh_file))
-            rh_gii = nibabel.load(str(rh_file))
+            lh_gii: Any = nibabel.load(str(lh_file))
+            rh_gii: Any = nibabel.load(str(rh_file))
             lh_pts = lh_gii.get_arrays_from_intent("NIFTI_INTENT_POINTSET")
             rh_pts = rh_gii.get_arrays_from_intent("NIFTI_INTENT_POINTSET")
             lh = lh_pts[0].data if lh_pts else lh_gii.darrays[0].data

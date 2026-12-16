@@ -31,6 +31,7 @@ Headless rendering requires Playwright Chromium::
 
 import os
 import tempfile
+from collections.abc import Mapping
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -56,7 +57,10 @@ roi_names = ["FFA", "OFA", "PPA", "RSC", "EBA", "V1"]
 rois = cortex.get_roi_verts("S1", roi_names)
 
 
-def make_roi_contrast(roi_weights, sigma=14.0):
+def make_roi_contrast(
+    roi_weights: Mapping[str, float],
+    sigma: float = 14.0,
+) -> cortex.Vertex:
     """Synthesize smooth cortical t-statistic blobs anchored to ROI centroids."""
     stat = np.zeros(n_total, dtype=np.float32)
     for name, weight in roi_weights.items():
@@ -156,8 +160,10 @@ with tempfile.TemporaryDirectory() as tmpdir:
 # Multi-subject cohorts and standalone static export
 # --------------------------------------------------
 # In a multi-participant study, pass each participant's own ``Volume`` or
-# ``Vertex`` object and pin ``fsaverage`` (or any template in your filestore or
-# ``$SUBJECTS_DIR``) as ``reference``:
+# ``Vertex`` object and pin a filestore template such as ``fsaverage``
+# (imported via :func:`cortex.download_subject` or
+# :func:`cortex.freesurfer.import_subj`) as ``reference``. A ``$SUBJECTS_DIR``
+# entry may still serve as the spherical registration hub:
 #
 # .. code-block:: python
 #

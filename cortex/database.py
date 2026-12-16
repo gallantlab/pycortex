@@ -12,7 +12,7 @@ import shutil
 import tempfile
 import warnings
 from hashlib import sha1
-from typing import Literal, Union, Optional, TypedDict, TYPE_CHECKING, overload, cast
+from typing import Any, Literal, Union, Optional, TypedDict, TYPE_CHECKING, overload, cast
 
 import numpy as np
 import numpy.typing as npt
@@ -382,7 +382,7 @@ class Database:
             verts = np.hstack([npz['left'], npz['right']])
             npz.close()
             return Vertex(verts, subject)
-        return npz
+        return cast(Any, npz)
     
     def get_mri_surf2surf_matrix(self, subject: str, surface_type: str, hemi: Literal['lh', 'rh', 'both']='both',
                                  fs_subj: Optional[str]=None, target_subj: str='fsaverage',
