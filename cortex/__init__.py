@@ -21,6 +21,7 @@ load = Dataset.from_file
 try:
     from cortex import webgl
     from cortex.webgl import show as webshow
+    from cortex.webgl import show_multi as webshow_multi
 except ImportError:
     pass
 

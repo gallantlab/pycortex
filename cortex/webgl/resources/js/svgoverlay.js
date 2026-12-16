@@ -151,27 +151,55 @@ var svgoverlay = (function(module) {
             needed = needed || this.layers[name].labels.meshes.left.visible;
         }
         if (needed) {
+            if (!this.depth && renderer && renderer.domElement) {
+                this.resize(
+                    renderer.domElement.clientWidth || renderer.domElement.width,
+                    renderer.domElement.clientHeight || renderer.domElement.height
+                );
+            }
+            if (!this.depth)
+                return;
             this.labels.left.visible = false;
             this.labels.right.visible = false;
             //Render depth image
             var clearAlpha = renderer.getClearAlpha();
             var clearColor = renderer.getClearColor().clone();
+            var gl = renderer.context;
+            var hadScissor = gl ? gl.isEnabled(gl.SCISSOR_TEST) : false;
+            renderer.enableScissorTest(false);
             renderer.setClearColor(0xffffff, 1);
             scene.overrideMaterial = this.depthshade;
             renderer.render(scene, camera, this.depth);
             scene.overrideMaterial = null;
+            renderer.setRenderTarget(null);
             renderer.setClearColor(clearColor, clearAlpha);
+            if (hadScissor)
+                renderer.enableScissorTest(true);
             this.labels.left.visible = true;
             this.labels.right.visible = true;
         }
     }
     module.SVGOverlay.prototype.resize = function(width, height) {
-        this.depth = new THREE.WebGLRenderTarget(width/2, height/2, {
-            minFilter: THREE.LinearFilter,
-            magFilter: THREE.LinearFilter,
-            format:THREE.RGBAFormat,
-            stencilBuffer:false,
-        });
+        if (!width || !height || width < 2 || height < 2)
+            return;
+        if (this._viewW === width && this._viewH === height && this.depth)
+            return;
+        this._viewW = width;
+        this._viewH = height;
+        var targetW = Math.max(1, Math.floor(width / 2));
+        var targetH = Math.max(1, Math.floor(height / 2));
+        if (!this.depth || targetW > (this._allocW || 0) || targetH > (this._allocH || 0)) {
+            this._allocW = Math.max(this._allocW || 0, targetW);
+            this._allocH = Math.max(this._allocH || 0, targetH);
+            if (this.depth)
+                this.depth.dispose();
+            this.depth = new THREE.WebGLRenderTarget(this._allocW, this._allocH, {
+                minFilter: THREE.LinearFilter,
+                magFilter: THREE.LinearFilter,
+                format:THREE.RGBAFormat,
+                stencilBuffer:false,
+            });
+        }
 
         for (var name in this.layers) {
             var uniforms = this.layers[name].labels.shader.uniforms;

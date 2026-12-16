@@ -47,7 +47,7 @@ import shutil
 import tempfile
 import threading
 import time
-from typing import Any, Callable, Mapping, Optional, TypeVar
+from typing import Any, Callable, Iterator, Mapping, Optional, TypeVar
 
 T = TypeVar("T")
 
@@ -66,8 +66,12 @@ SWIFTSHADER_CHROMIUM_ARGS = [
 ]
 
 
-def _wait_for_viewer_loaded(handle, timeout: float = 60.0) -> None:
-    """Block until ``window.viewer.loaded`` resolves in the browser.
+def _wait_for_viewer_loaded(
+    handle,
+    timeout: float = 60.0,
+    loaded_expr: str = "window.viewer.loaded.state",
+) -> None:
+    """Block until the viewer's ``loaded`` Deferred resolves in the browser.
 
     The WebSocket "connect" message fires as soon as the page DOM is ready,
     but the WebGL viewer's CTM mesh download, parse, and initial render
@@ -86,7 +90,7 @@ def _wait_for_viewer_loaded(handle, timeout: float = 60.0) -> None:
     while time.monotonic() < deadline:
         try:
             result = handle.send(
-                method="run", params=["window.viewer.loaded.state", []]
+                method="run", params=[loaded_expr, []]
             )
         except Exception as exc:
             last_err = repr(exc)
@@ -162,7 +166,11 @@ class _PlaywrightThread:
         pw_thread.shutdown()               # tears down browser + playwright
     """
 
-    def __init__(self, download_dir: Optional[str] = None) -> None:
+    def __init__(
+        self,
+        download_dir: Optional[str] = None,
+        viewport: Optional[tuple[int, int]] = None,
+    ) -> None:
         self._ready_future: concurrent.futures.Future[None] = (
             concurrent.futures.Future()
         )
@@ -172,6 +180,7 @@ class _PlaywrightThread:
         # until the file is complete, which the sync API cannot do from inside
         # an event callback. Without a directory they are left unsaved.
         self._download_dir = download_dir
+        self._viewport = viewport
         self._pending_downloads: list[Any] = []
         self._downloads: list[str] = []
         self._downloads_changed = threading.Condition()
@@ -307,7 +316,15 @@ class _PlaywrightThread:
             self._browser = self._playwright.chromium.launch(
                 headless=True, args=SWIFTSHADER_CHROMIUM_ARGS
             )
-            self._page = self._browser.new_page()
+            if self._viewport is not None:
+                self._page = self._browser.new_page(
+                    viewport={
+                        "width": int(self._viewport[0]),
+                        "height": int(self._viewport[1]),
+                    }
+                )
+            else:
+                self._page = self._browser.new_page()
 
             # Register listeners *before* navigation so we capture
             # errors that fire during page load (e.g. WebGL failures).
@@ -437,7 +454,7 @@ def headless_viewer(
     *,
     timeout: float = 60.0,
     download_dir: Optional[str] = None,
-):
+) -> Iterator[Any]:
     """Context manager that yields a connected ``JSMixer`` handle rendered in a
     headless Chromium browser.
 
@@ -603,6 +620,127 @@ def headless_viewer(
             except Exception:
                 logger.warning("Failed to close viewer handle", exc_info=True)
 
+        try:
+            pw_thread.shutdown()
+        except Exception:
+            logger.warning("Failed to shut down Playwright thread", exc_info=True)
+
+        try:
+            server.stop()
+        except Exception:
+            logger.warning("Failed to stop Tornado server", exc_info=True)
+
+        if owns_download_dir:
+            shutil.rmtree(download_dir, ignore_errors=True)
+
+
+@contextlib.contextmanager
+def headless_multiviewer(
+    views: Any,
+    viewer_params: Optional[Mapping[str, Any]] = None,
+    *,
+    windowsize: tuple[int, int] = (1280, 800),
+    timeout: float = 60.0,
+    download_dir: Optional[str] = None,
+) -> Iterator[Any]:
+    """Context manager that yields a connected ``JSMultiMixer`` handle rendered
+    in a headless Chromium browser.
+
+    Parameters
+    ----------
+    views : sequence, mapping, or Dataset
+        Panel views forwarded to :func:`cortex.webgl.show_multi`.
+    viewer_params : Mapping[str, Any], optional
+        Extra keyword arguments forwarded to :func:`cortex.webgl.show_multi`
+        (``port``, ``open_browser``, ``autoclose``, and ``display_url`` are
+        managed automatically for headless usage).
+    windowsize : tuple of (int, int), optional
+        Browser viewport ``(width, height)`` in pixels. Default ``(1280, 800)``.
+    timeout : float, optional
+        Seconds to wait for the WebSocket connection and surface/data loading
+        before raising ``RuntimeError``. Default ``60.0``.
+    download_dir : str, optional
+        Directory for browser-initiated downloads, cleaned up on exit when None.
+
+    Yields
+    ------
+    handle : JSMultiMixer
+        Connected RPC handle supporting ``setInflateMode``, ``setFlatMode``,
+        ``setMix``, ``setViewPreset``, ``setCamera``, ``pickVertex``,
+        ``setYoke``, and ``getImage``.
+    """
+    filtered_params = {
+        k: v
+        for k, v in (viewer_params or {}).items()
+        if k not in ("port", "open_browser", "autoclose", "display_url")
+    }
+    server = cortex.webgl.show_multi(
+        views,
+        port=0,
+        open_browser=False,
+        autoclose=False,
+        display_url=False,
+        **filtered_params,
+    )
+    url = f"http://localhost:{server.port}/multi.html"
+    server.disconnect_on_close = False
+
+    owns_download_dir = download_dir is None
+    if download_dir is None:
+        download_dir = tempfile.mkdtemp(prefix="pycortex-downloads-")
+    pw_thread = _PlaywrightThread(download_dir=download_dir, viewport=windowsize)
+
+    handle = None
+    connect_result: dict[str, Any] = {}
+
+    def _await_client() -> None:
+        try:
+            connect_result["handle"] = server.get_client()
+        except BaseException as exc:  # noqa: BLE001 - reported to main thread
+            connect_result["error"] = exc
+
+    client_thread = threading.Thread(
+        target=_await_client, name="headless-multiview-await-client", daemon=True
+    )
+
+    try:
+        client_thread.start()
+        try:
+            pw_thread.start(url, timeout=timeout)
+            client_thread.join(timeout=timeout)
+            if "error" in connect_result:
+                raise connect_result["error"]
+            if "handle" not in connect_result:
+                raise TimeoutError(
+                    f"No WebSocket 'connect' received within {timeout:.0f}s"
+                )
+            handle = connect_result["handle"]
+        except Exception as e:
+            browser_errors = pw_thread.browser_errors
+            detail = (
+                "\nBrowser errors:\n" + "\n".join(browser_errors)
+                if browser_errors
+                else "\nNo browser errors were captured."
+            )
+            server.connect.set()
+            raise RuntimeError(
+                f"Failed to establish WebSocket connection with headless browser at {url} "
+                f"within {timeout:.0f} seconds. {detail}"
+            ) from e
+
+        assert not isinstance(handle, list)
+        handle.server = server
+        handle._pw_thread = pw_thread
+
+        _wait_for_viewer_loaded(
+            handle,
+            timeout=timeout,
+            loaded_expr="window.multiviewer.loaded.state",
+        )
+
+        yield handle
+
+    finally:
         try:
             pw_thread.shutdown()
         except Exception:

@@ -1,0 +1,38 @@
+{% autoescape None %}
+{% extends template.html %}
+{% block javascripts %}
+<link rel="stylesheet" href="resources/css/multiview.css" type='text/css' />
+<script type='text/javascript' src='resources/js/multiview.js'></script>
+{% end %}
+{% block jsinit %}
+    var viewers = [], subjects = {}, sock, viewopts, yokeController, multiviewer;
+{% end %}
+{% block onload %}
+    viewopts = {{viewopts}};
+    var opts = {
+        subjects: {{subjects}},
+        panels: {{panels_json}},
+        nrows: {{nrows}},
+        ncols: {{ncols}},
+        yoke: {{yoke}},
+        sync_cursor: {{sync_cursor}},
+        referencePosition: {{reference_position}},
+        python_interface: {% if python_interface %}true{% else %}false{% end %},
+    };
+    multiviewer = new multiview.MultiViewer(opts);
+    viewers = multiviewer.viewers;
+    yokeController = multiviewer.yokeController;
+    subjects = multiviewer.surfaces;
+
+    window.multiviewer = multiviewer;
+    window.viewers = viewers;
+    window.yokeController = yokeController;
+    window.subjects = subjects;
+
+    {% if python_interface %}
+    sock = new Websock();
+    {% end %}
+{% end %}
+{% block extrahtml %}
+<div id="ctmload" class="loadmsg" style="display:none;"></div>
+{% end %}

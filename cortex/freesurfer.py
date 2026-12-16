@@ -289,7 +289,11 @@ def import_subj(
     ``surf/?h.sulc``            ``surface-info/sulcaldepth.npz``  sulcal depth
     ``surf/?h.thickness``       ``surface-info/thickness.npz``    cortical thickness
     ``surf/?h.curv``            ``surface-info/curvature.npz``    curvature
+    ``surf/?h.sphere.reg``      ``surface-info/sphere_reg.npz``   spherical reg.
     ==========================  ================================  ==================
+
+    ``surf/?h.sphere.reg`` is imported un-negated under ``sphere_left`` /
+    ``sphere_right`` keys when both hemisphere registration files exist.
     """
     # Check if freesurfer is sourced or if subjects dir is passed
     freesurfer_subject_dir = _get_freesurfer_subject_dir(freesurfer_subject_dir)
@@ -365,6 +369,11 @@ def import_subj(
             left=-lh, 
             right=-rh
         )
+    import_sphere_reg(
+        freesurfer_subject,
+        pycortex_subject=pycortex_subject,
+        freesurfer_subject_dir=freesurfer_subject_dir,
+    )
     # Update the database by re-initializing it
     database.db = database.Database()
 
@@ -1030,6 +1039,205 @@ def mri_surf2surf(data, source_subj, target_subj, hemi, subjects_dir=None):
     return output_data
 
 
+def _sphere_reg_npz_path(subject: str) -> str:
+    """Resolve the path to ``surface-info/sphere_reg.npz`` for ``subject``."""
+    subjects = getattr(database.db, "subjects", None)
+    if isinstance(subjects, dict) and subject in subjects:
+        return database.db.get_paths(subject)["surfinfo"].format(
+            type="sphere_reg", opts=""
+        )
+    filestore_root = (
+        getattr(database.db, "filestore", None) or database.default_filestore
+    )
+    return os.path.join(filestore_root, subject, "surface-info", "sphere_reg.npz")
+
+
+def import_sphere_reg(
+    freesurfer_subject: str,
+    pycortex_subject: Optional[str] = None,
+    freesurfer_subject_dir: Optional[str] = None,
+) -> bool:
+    """Import ``?h.sphere.reg`` coordinates into a pycortex subject's ``surface-info``.
+
+    Stores ``sphere_left`` and ``sphere_right`` spherical registration
+    coordinates in ``<filestore>/<pycortex_subject>/surface-info/sphere_reg.npz``
+    so cross-subject vertex mapping (e.g., synchronized multi-subject cursors
+    in WebGL) works without requiring ``$SUBJECTS_DIR`` at visualization time.
+
+    Parameters
+    ----------
+    freesurfer_subject : str
+        FreeSurfer subject name.
+    pycortex_subject : str, optional
+        Target pycortex subject name. Defaults to ``freesurfer_subject``.
+    freesurfer_subject_dir : str, optional
+        FreeSurfer subjects directory. Defaults to ``$SUBJECTS_DIR``.
+
+    Returns
+    -------
+    imported : bool
+        True if both ``lh.sphere.reg`` and ``rh.sphere.reg`` were found and
+        saved; False if either file was missing.
+    """
+    freesurfer_subject_dir = _get_freesurfer_subject_dir(freesurfer_subject_dir)
+    if pycortex_subject is None:
+        pycortex_subject = freesurfer_subject
+
+    lh_file = get_paths(
+        freesurfer_subject, "lh", "surf", freesurfer_subject_dir=freesurfer_subject_dir
+    ).format(name="sphere.reg")
+    rh_file = get_paths(
+        freesurfer_subject, "rh", "surf", freesurfer_subject_dir=freesurfer_subject_dir
+    ).format(name="sphere.reg")
+    if not (os.path.exists(lh_file) and os.path.exists(rh_file)):
+        return False
+
+    lh_pts, _ = parse_surf(lh_file)
+    rh_pts, _ = parse_surf(rh_file)
+    npz_path = _sphere_reg_npz_path(pycortex_subject)
+    os.makedirs(os.path.dirname(npz_path), exist_ok=True)
+    # Stored under sphere_left/sphere_right rather than left/right so 1-D-only
+    # readers like db.get_surfinfo do not treat (N, 3) arrays as scalars.
+    np.savez_compressed(
+        npz_path,
+        sphere_left=np.asarray(lh_pts, dtype=np.float32),
+        sphere_right=np.asarray(rh_pts, dtype=np.float32),
+    )
+    return True
+
+
+def _normalize_sphere_pts(pts: np.ndarray) -> npt.NDArray[np.float32]:
+    """Normalize spherical coordinates onto the unit sphere."""
+    arr = np.asarray(pts, dtype=np.float64)
+    norms = np.linalg.norm(arr, axis=1)
+    med = float(np.median(norms)) if len(norms) > 0 else 0.0
+    if len(arr) > 10 and med > 0 and np.ptp(norms) > 0.01 * med:
+        A = np.column_stack([2.0 * arr, np.ones(len(arr), dtype=np.float64)])
+        b = np.sum(arr * arr, axis=1)
+        sol, _, _, _ = np.linalg.lstsq(A, b, rcond=None)
+        warnings.warn(
+            "Registered sphere coordinates are not centered at (0, 0, 0); "
+            "re-centering before unit normalization.",
+            UserWarning,
+        )
+        arr = arr - sol[:3]
+        norms = np.linalg.norm(arr, axis=1)
+    safe_norms = np.where(norms > 0, norms, 1.0)[:, None]
+    return (arr / safe_norms).astype(np.float32)
+
+
+def read_subject_sphere_reg(
+    cx_subject: str,
+    freesurfer_subject_dir: Optional[str] = None,
+    fs_subject: Optional[str] = None,
+) -> Optional[tuple[npt.NDArray[np.float32], npt.NDArray[np.float32]]]:
+    """Load unit-normalized ``?h.sphere.reg`` coordinates for a pycortex subject.
+
+    Resolution order:
+    1. ``<filestore>/<cx_subject>/surface-info/sphere_reg.npz``
+    2. ``sphere_reg`` / ``sphere.reg`` surfaces in the subject's ``surfaces/`` dir
+    3. FreeSurfer ``{freesurfer_subject_dir or $SUBJECTS_DIR}/{fs_subject or cx_subject}/surf/{lh,rh}.sphere.reg``
+    4. Cached HCP/standard spheres for ``32k_fs_LR``, ``fsaverage5``, ``fsaverage6``
+
+    Vertex counts are validated against the subject's ``pia`` (or ``fiducial``)
+    surface so mismatched meshes are never mis-indexed.
+
+    Returns
+    -------
+    spheres : tuple of (lh_pts, rh_pts) or None
+        Unit-sphere ``float32`` arrays of shape ``(n_left, 3)`` and
+        ``(n_right, 3)``, or None if no valid registration is available.
+    """
+    expected_n: Optional[tuple[int, int]] = None
+    if cx_subject in database.db.subjects:
+        try:
+            lpts, _ = database.db.get_surf(cx_subject, "pia", hemisphere="lh")
+            rpts, _ = database.db.get_surf(cx_subject, "pia", hemisphere="rh")
+            expected_n = (len(lpts), len(rpts))
+        except (IOError, KeyError, FileNotFoundError):
+            try:
+                lpts, _ = database.db.get_surf(cx_subject, "fiducial", hemisphere="lh")
+                rpts, _ = database.db.get_surf(cx_subject, "fiducial", hemisphere="rh")
+                expected_n = (len(lpts), len(rpts))
+            except (IOError, KeyError, FileNotFoundError):
+                return None
+
+    def _valid(lh: np.ndarray, rh: np.ndarray) -> bool:
+        if expected_n is None:
+            return len(lh) > 0 and len(rh) > 0
+        return len(lh) == expected_n[0] and len(rh) == expected_n[1]
+
+    # 1. Filestore surface-info/sphere_reg.npz
+    npz_path = _sphere_reg_npz_path(cx_subject)
+    if os.path.exists(npz_path):
+        try:
+            with np.load(npz_path) as data:
+                lh_key = "sphere_left" if "sphere_left" in data else "left"
+                rh_key = "sphere_right" if "sphere_right" in data else "right"
+                lh = np.asarray(data[lh_key])
+                rh = np.asarray(data[rh_key])
+            if _valid(lh, rh):
+                return _normalize_sphere_pts(lh), _normalize_sphere_pts(rh)
+        except Exception:
+            pass
+
+    # 2. Surfaces directory GIFTI (sphere_reg or sphere.reg)
+    try:
+        surfs = database.db.get_paths(cx_subject)["surfs"]
+        for key in ("sphere_reg", "sphere.reg"):
+            if key in surfs and "lh" in surfs[key] and "rh" in surfs[key]:
+                lh, _ = database.db.get_surf(cx_subject, key, hemisphere="lh")
+                rh, _ = database.db.get_surf(cx_subject, key, hemisphere="rh")
+                if _valid(lh, rh):
+                    return _normalize_sphere_pts(lh), _normalize_sphere_pts(rh)
+    except Exception:
+        pass
+
+    # 3. FreeSurfer $SUBJECTS_DIR
+    fs_dir = freesurfer_subject_dir or os.environ.get("SUBJECTS_DIR")
+    fs_name = fs_subject or cx_subject
+    if fs_dir:
+        lh_file = get_paths(fs_name, "lh", "surf", freesurfer_subject_dir=fs_dir).format(
+            name="sphere.reg"
+        )
+        rh_file = get_paths(fs_name, "rh", "surf", freesurfer_subject_dir=fs_dir).format(
+            name="sphere.reg"
+        )
+        if os.path.exists(lh_file) and os.path.exists(rh_file):
+            try:
+                lh, _ = parse_surf(lh_file)
+                rh, _ = parse_surf(rh_file)
+                if _valid(lh, rh):
+                    return _normalize_sphere_pts(lh), _normalize_sphere_pts(rh)
+            except Exception:
+                pass
+
+    # 4. Cached HCP / fsaverage standard spheres (never downloads implicitly)
+    space_map = {
+        "32k_fs_LR": "fs_LR_32k",
+        "fsaverage5": "fsaverage5",
+        "fsaverage6": "fsaverage6",
+    }
+    if cx_subject in space_map:
+        try:
+            from . import hcp
+
+            lh_file = hcp.ensure_sphere_files(space_map[cx_subject], "L", download=False)
+            rh_file = hcp.ensure_sphere_files(space_map[cx_subject], "R", download=False)
+            lh_gii: Any = nibabel.load(str(lh_file))
+            rh_gii: Any = nibabel.load(str(rh_file))
+            lh_pts = lh_gii.get_arrays_from_intent("NIFTI_INTENT_POINTSET")
+            rh_pts = rh_gii.get_arrays_from_intent("NIFTI_INTENT_POINTSET")
+            lh = lh_pts[0].data if lh_pts else lh_gii.darrays[0].data
+            rh = rh_pts[0].data if rh_pts else rh_gii.darrays[0].data
+            if _valid(lh, rh):
+                return _normalize_sphere_pts(lh), _normalize_sphere_pts(rh)
+        except Exception:
+            pass
+
+    return None
+
+
 def _read_sphere_reg(subject, hemi, subjects_dir=None):
     """Read the registered sphere (``?h.sphere.reg``) vertex coordinates.
 
@@ -1039,23 +1247,50 @@ def _read_sphere_reg(subject, hemi, subjects_dir=None):
     Parameters
     ----------
     subject : str
-        Freesurfer subject name.
+        Freesurfer (or pycortex) subject name.
     hemi : str in ("lh", "rh")
         Hemisphere.
     subjects_dir : str, optional
         Freesurfer subjects directory. Defaults to the environment variable
-        $SUBJECTS_DIR if None.
+        $SUBJECTS_DIR if None. Falls back to the pycortex filestore when
+        ``subjects_dir`` is not passed and ``?h.sphere.reg`` is not found in
+        ``$SUBJECTS_DIR``.
 
     Returns
     -------
     pts : ndarray, shape (n_verts, 3)
         Registered sphere vertex coordinates for this subject/hemisphere.
     """
+    if subjects_dir is not None or "SUBJECTS_DIR" in os.environ:
+        surf_file = get_paths(subject, hemi, 'surf',
+                              freesurfer_subject_dir=subjects_dir).format(
+                                  name='sphere.reg')
+        if os.path.exists(surf_file) or subjects_dir is not None:
+            pts, _ = parse_surf(surf_file)
+            return _normalize_sphere_pts(pts)
+
+    npz_path = _sphere_reg_npz_path(subject)
+    if os.path.exists(npz_path):
+        with np.load(npz_path) as data:
+            pref_key = "sphere_left" if hemi == "lh" else "sphere_right"
+            alt_key = "left" if hemi == "lh" else "right"
+            key = pref_key if pref_key in data else alt_key
+            return _normalize_sphere_pts(np.asarray(data[key]))
+
+    try:
+        surfs = database.db.get_paths(subject)["surfs"]
+        for surf_key in ("sphere_reg", "sphere.reg"):
+            if surf_key in surfs and hemi in surfs[surf_key]:
+                pts, _ = database.db.get_surf(subject, surf_key, hemisphere=hemi)
+                return _normalize_sphere_pts(pts)
+    except Exception:
+        pass
+
     surf_file = get_paths(subject, hemi, 'surf',
                           freesurfer_subject_dir=subjects_dir).format(
                               name='sphere.reg')
     pts, _ = parse_surf(surf_file)
-    return pts
+    return _normalize_sphere_pts(pts)
 
 
 def _surf2surf_nnfr_matrix(src_sphere, trg_sphere):
