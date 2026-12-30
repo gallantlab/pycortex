@@ -16,8 +16,8 @@ class Transform:
 
     Parameters
     ----------
-    xfm : ndarray
-        4x4 affine transformation matrix.
+    xfm : array_like
+        4x4 affine transformation matrix. Stored as an ndarray.
     reference : str, tuple of int, ndarray, or nibabel.Nifti1Image
         Reference space for the transform. If a str, treated as a path to a
         nibabel-readable image (loaded to set `reference` and `shape`); if
@@ -29,8 +29,9 @@ class Transform:
     shape: tuple[int, int, int]
     reference: Optional[Union[str, "nibabel.Nifti1Image", npt.NDArray]]
 
-    def __init__(self, xfm: npt.NDArray, reference: Union[str, tuple[int, int, int], npt.NDArray, "nibabel.Nifti1Image"]):
-        self.xfm = xfm
+    def __init__(self, xfm: npt.ArrayLike, reference: Union[str, tuple[int, int, int], npt.NDArray, "nibabel.Nifti1Image"]):
+        # The database reads transforms from JSON, as nested lists.
+        self.xfm: npt.NDArray = np.asarray(xfm)
         self.reference = None
 
         if isinstance(reference, str):
