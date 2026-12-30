@@ -102,3 +102,10 @@ def test_warning_is_raised_on_item_access(db, filestore):
     db.reload_subjects()
     with pytest.warns(UserWarning, match="this subject is a test"):
         db[SUBJECT]
+
+
+def test_get_xfm_returns_ndarray(db):
+    # matrices.xfm is JSON, so the matrix is loaded as nested lists.
+    xfm = db.get_xfm(SUBJECT, "full-head").xfm
+    assert isinstance(xfm, np.ndarray)
+    np.testing.assert_array_equal(xfm, np.eye(4))
